@@ -2,7 +2,7 @@
 
 ## 1. Project Overview
 
-This is an AI-powered life insurance underwriting assistant that helps underwriters assess customer risk through a conversational chat interface. The system uses large language models (Claude and Gemini) to run multi-specialist underwriting assessments across finance, health, and life risk categories, then aggregates the results into a structured underwriting report. A suite of five GitHub Actions CI/CD tools provides automated code review, documentation generation, test generation, and UAT facilitation for the repository itself.
+An AI-powered life insurance underwriting assistant that helps underwriters assess customer risk profiles through a conversational chat interface. The system uses a multi-agent LangGraph architecture where a coordinator agent orchestrates specialist LLM assessments across domains (finance, health, life, etc.) and aggregates results into a structured underwriting report. A suite of five GitHub Actions CI/CD tools (code review, tech docs, business docs, auto-testing, and UAT facilitation) powered by Claude AI supports the development lifecycle.
 
 ---
 
@@ -10,42 +10,72 @@ This is an AI-powered life insurance underwriting assistant that helps underwrit
 
 | Component | Technology | Version/Notes |
 |---|---|---|
-| Backend API | FastAPI (Python) | Served on port 8000 |
-| Agent Framework | LangGraph + LangChain | Custom `StateGraph` agent |
-| Primary LLM | Anthropic Claude | `claude-sonnet-4-20250514` (deep), `claude-haiku-4-5-20251001` (fast) |
-| Secondary LLM | Google Gemini | `gemini-3-flash-preview` |
-| Frontend | [TODO: what framework is the frontend built with?] | Served on port 8080 |
-| Session Memory / Checkpointing | Redis (via LangGraph `AsyncRedisSaver`) | `redis/redis-stack-server:7.2.0-v14` |
-| Persistent Storage | PostgreSQL | `postgres:16-alpine`, used by Chainlit |
-| Customer Data | SQLite databases | Mounted as read-only volumes |
-| Streaming | Server-Sent Events (SSE) | `sse-starlette` |
-| Risk Classification Model | CatBoostClassifier | v1.0, trained on merged customer/KYC/application data |
-| CI/CD AI Tools | Anthropic Claude (`claude-sonnet-4-6`) | Via GitHub Actions workflows |
-| Email Notifications | SendGrid | Used by CI/CD scripts |
-| Containerisation | Docker Compose | Multi-service stack |
+| Backend framework | FastAPI | Python, with SSE streaming via `sse_starlette` |
+| Agent orchestration | LangGraph | `StateGraph` with custom tool-call loop |
+| LLM — fast (default) | Anthropic Claude Haiku | `claude-haiku-4-5-20251001` |
+| LLM — full | Anthropic Claude Sonnet | `claude-sonnet-4-20250514` |
+| LLM — alternative | Google Gemini Flash | `gemini-3-flash-preview` |
+| Memory / checkpointing | Redis (LangGraph Redis Saver) | `redis-stack-server:7.2.0-v14` |
+| Customer data | SQLite databases | `customer_profile.db`, `feature_importance.db`, `model_predictions.db`, `application_profile.db` |
+| Frontend | Chainlit | Served on port 8080 |
+| Frontend ↔ Backend DB | PostgreSQL | `postgres:16-alpine`; used by Chainlit |
+| Risk model (reference) | CatBoostClassifier | `model_card.json` v1.0, trained on merged customer datasets |
+| Containerisation | Docker Compose | Multi-service: redis, postgres, backend, frontend |
+| CI/CD AI tooling | Anthropic Claude Sonnet (`claude-sonnet-4-6`) | 5 GitHub Actions workflows |
+| Email notifications | SendGrid | Via `SENDGRID_API_KEY` |
+| Python version | 3.12 | Used in all GitHub Actions workflows |
 
 ---
 
 ## 3. Architecture
 
-The system is composed of four main runtime services orchestrated via Docker Compose:
+```
+┌─────────────┐        HTTP/SSE        ┌──────────────────────────────────────┐
+│  Frontend   │◄──────────────────────►│  FastAPI backend  (/chat, /health)   │
+│ (Chainlit)  │                        │                                       │
+│  port 8080  │                        │  build_agent()                        │
+└─────────────┘                        │    └─ LangGraph StateGraph            │
+       │                               │         ├─ agent node (coordinator)   │
+       │ DB                            │         │   └─ Claude Haiku/Sonnet    │
+       ▼                               │         └─ tool nodes                 │
+┌─────────────┐                        │               ├─ get_customer_profile  │
+│ PostgreSQL  │                        │               ├─ customer_lookalike    │
+│ (Chainlit   │                        │               └─ run_underwriting_     │
+│  sessions)  │                        │                   assessment           │
+└─────────────┘                        │                     ├─ N specialist    │
+                                       │                     │   LLM calls      │
+┌─────────────┐                        │                     │   (async, sem=4) │
+│    Redis    │◄──── checkpointer ────►│                     └─ aggregator LLM  │
+│  port 6379  │   (conversation state) └──────────────────────────────────────┘
+└─────────────┘                                   │
+                                                   │ read-only mounts
+                                       ┌───────────▼──────────┐
+                                       │   SQLite databases    │
+                                       │  customer_profile.db  │
+                                       │  feature_importance.db│
+                                       │  model_predictions.db │
+                                       │  application_profile.db│
+                                       └──────────────────────┘
+```
 
-1. **Frontend** (port 8080) — A chat UI [TODO: confirm frontend framework] that sends user messages to the backend and renders streaming responses.
-2. **Backend** (port 8000) — A FastAPI application that exposes a `/chat` SSE endpoint. On each request it builds a LangGraph agent (`build_agent`) configured with a specified model, temperature, and assessment mode (`fast` or `deep`).
-3. **Redis** (port 6379) — Acts as the LangGraph checkpoint store (`AsyncRedisSaver`), persisting conversation state per `session_id` across turns. **Note:** Redis is currently a local container; memory does not persist across serverless backend restarts (see Known Issues).
-4. **PostgreSQL** (port 5432) — Stores Chainlit-related data, initialised via `postgres/init.sql`.
-
-**Agent flow:**
-- The LangGraph agent receives a user message and decides which tool(s) to call, one at a time.
-- Available tools: `get_customer_profile` (fetches customer data from SQLite), `customer_lookalike` (finds similar customers from a pre-computed similarity dictionary), and `run_underwriting_assessment` (the core risk engine).
-- The assessment tool fans out to multiple specialist LLM calls (finance, health, life, etc.) concurrently (capped at 4 concurrent via `asyncio.Semaphore`), then aggregates results using a structured-output LLM call that produces a typed `UnderwritingReport` Pydantic object.
-- Results stream back to the frontend via SSE, with separate event types for tool activity (`tool_start`), model tokens (`response`), and thinking tokens.
-
-**CI/CD tools** (`.github/workflows/`) run as GitHub Actions and use a separate shared Python layer (`shared.py`) to call the Claude API, read source files from GitHub, write outputs to a dedicated `ai-delivery-outputs` repository, post PR comments, and send email notifications via SendGrid.
+**Request flow:**
+1. The frontend sends a chat message to `POST /chat` on the backend.
+2. `build_agent()` constructs a LangGraph agent with Redis-backed conversation memory keyed by `session_id`.
+3. The coordinator agent (Claude) decides whether to call tools (`get_customer_profile`, `customer_lookalike`, `run_underwriting_assessment`) or return a final answer.
+4. `run_underwriting_assessment` fans out to multiple specialist LLMs in parallel (semaphore-capped at 4) covering assessment categories (finance, health, life, etc.), then aggregates results into a typed `UnderwritingReport` via a structured output LLM call.
+5. All events (tool start/end, model stream tokens, thinking tokens) are streamed back to the frontend as SSE events.
+6. The GitHub Actions CI/CD workflows use a separate set of Claude API calls (via `shared.py`) for code review, documentation generation, test generation, and UAT facilitation — outputs are written to a separate `ai-delivery-outputs` repository.
 
 ---
 
 ## 4. Local Development Setup
+
+### Prerequisites
+
+- Docker and Docker Compose installed
+- An `.env` file in the repo root (see [Environment Variables](#5-environment-variables))
+
+### Steps
 
 1. **Clone the repository**
 
@@ -54,108 +84,86 @@ git clone https://github.com/kylodeng/underwriting_chatbot-main.git
 cd underwriting_chatbot-main
 ```
 
-2. **Create the root `.env` file** (see [Environment Variables](#5-environment-variables) below)
+2. **Create the root `.env` file**
 
 ```bash
-cp .env.example .env   # if provided, otherwise create manually
+cp .env.example .env   # if an example exists, otherwise create manually
+# Fill in required values — see Environment Variables section below
 ```
 
-3. **Ensure the SQLite database files are present** under `./database/`
-
-```
-database/customer_profile.db
-database/feature_importance.db
-database/model_predictions.db
-database/application_profile.db
-```
-
-[TODO: how are these database files generated or sourced — are they checked in, generated by a script, or downloaded from somewhere?]
-
-4. **Build and start all services**
+3. **Start all services with Docker Compose**
 
 ```bash
 docker compose up --build
 ```
 
-5. **Verify the backend is healthy**
+4. **Verify the backend is healthy**
 
 ```bash
 curl http://localhost:8000/health
 # Expected: {"status": "ok"}
 ```
 
-6. **Access the frontend**
+5. **Access the frontend**
 
-Open `http://localhost:8080` in your browser.
+Open [http://localhost:8080](http://localhost:8080) in your browser.
 
-**For backend-only development (without Docker):**
-
-7. **Install Python dependencies**
+6. **(Optional) Run the backend locally without Docker**
 
 ```bash
 cd backend
-pip install -r requirements.txt  # [TODO: confirm requirements.txt filename/location]
-```
-
-8. **Start Redis locally** (required for session memory)
-
-```bash
-docker run -p 6379:6379 redis/redis-stack-server:7.2.0-v14
-```
-
-9. **Run the backend**
-
-```bash
-cd backend
+pip install -r requirements.txt   # [TODO: confirm requirements.txt filename and location]
 uvicorn main:app --reload --port 8000
+```
+
+7. **(Optional) Run the frontend locally without Docker**
+
+```bash
+cd frontend
+# [TODO: confirm frontend start command — likely chainlit run app.py or npm start]
 ```
 
 ---
 
 ## 5. Environment Variables
 
-The backend reads from a `.env` file at the project root (loaded via `python-dotenv`). The CI/CD scripts read from GitHub Actions secrets.
-
-### Application (`.env`)
+Variables are loaded from a root-level `.env` file (mounted into the `backend` container via `env_file: .env`).
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | — | Anthropic API key for Claude LLM calls |
-| `GOOGLE_API_KEY` | Yes (if using Gemini) | — | Google API key for Gemini LLM calls |
-| `REDIS_HOST` | No | `localhost` | Hostname of the Redis instance |
+| `ANTHROPIC_API_KEY` | Yes | — | API key for Anthropic Claude (all LLM calls) |
+| `GOOGLE_API_KEY` | No | — | API key for Google Gemini (required only if using `gemini` model) |
+| `REDIS_HOST` | No | `localhost` | Redis hostname; set to `redis` automatically inside Docker Compose |
+| `GH_TOKEN` | Yes (CI only) | — | GitHub personal access token for CI/CD workflow scripts |
+| `SENDGRID_API_KEY` | Yes (CI only) | — | SendGrid API key for email notifications from CI/CD tools |
+| `OUTPUT_REPO` | No (CI only) | `ai-delivery-outputs` | GitHub repo name where CI tool outputs are written |
+| `OUTPUT_REPO_OWNER` | No (CI only) | `GITHUB_REPOSITORY_OWNER` | GitHub org/user owning the output repo |
+| `NOTIFY_EMAIL` | No (CI only) | `kylo.deng@capco.com` | Recipient email for CI tool notifications |
+| `SENDER_EMAIL` | No (CI only) | `kylo.deng@capco.com` | Sender email for CI tool notifications |
 
-[TODO: are there any additional environment variables required by the frontend service?]
-
-### GitHub Actions (repository secrets)
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | — | Anthropic API key used by CI/CD tool scripts |
-| `GH_TOKEN` | Yes | — | GitHub personal access token with repo read/write access |
-| `SENDGRID_API_KEY` | Yes | — | SendGrid API key for email notifications |
-| `OUTPUT_REPO` | No | `ai-delivery-outputs` | Repository name where AI tool outputs are written |
-| `OUTPUT_REPO_OWNER` | No | `github.repository_owner` | Owner of the output repository |
-| `NOTIFY_EMAIL` | No | `kylo.deng@capco.com` | Recipient address for notification emails |
-| `SENDER_EMAIL` | No | `kylo.deng@capco.com` | Sender address for notification emails |
+> **Note:** PostgreSQL credentials are hardcoded in `docker-compose.yml` (`chainlit`/`chainlit`). [TODO: should these be moved to environment variables for production?]
 
 ---
 
 ## 6. Running Tests
 
-[TODO: are there any existing test files in the repository? No test files were found in the provided source. The CI/CD Tool 4 (`tool4_auto_testing.py`) generates tests and writes them to the `ai-delivery-outputs` repository but does not appear to run them locally.]
+[TODO: No test files or test runner configuration were found in the provided source files. How are tests run for this project?]
 
-To trigger AI-generated test generation via GitHub Actions:
+The repository includes a GitHub Actions workflow (Tool 4 — Auto Testing) that **generates** test files using Claude AI and writes them to the `ai-delivery-outputs` repository. To trigger it:
+
+- **On PR open/sync** (for files matching `src/**`, `*.py`, `*.js`, `*.ts`): automatic
+- **Manually via GitHub Actions UI:**
 
 ```
-# Via GitHub Actions UI: Actions → "Tool 4 — Auto Testing" → Run workflow
-# Select mode: generate (new tests) or gap-analysis (coverage gaps)
+GitHub → Actions → "Tool 4 — Auto Testing" → Run workflow
+  test_mode: generate | gap-analysis
 ```
 
 ---
 
 ## 7. Deployment
 
-### Local / development
+### Local / Development
 
 ```bash
 docker compose up --build
@@ -163,25 +171,37 @@ docker compose up --build
 
 ### Production
 
-[TODO: is there any cloud infrastructure (Terraform, Bicep, Kubernetes manifests) for production deployment? No IaC files were found in the provided source.]
+[TODO: No IaC files (Terraform, Bicep, etc.) were found in the provided source files. What is the target cloud provider and deployment method?]
 
-**GitHub Actions CI/CD tools are deployed as workflows in `.github/workflows/` and require the following repository secrets to be set:**
+**Key notes from the code:**
+- The backend Dockerfile must exist at `./backend/Dockerfile` (referenced in `docker-compose.yml`).
+- The frontend Dockerfile must exist at `./frontend/Dockerfile`.
+- SQLite database files must be present at `./database/` before starting:
+  - `customer_profile.db`
+  - `feature_importance.db`
+  - `model_predictions.db`
+  - `application_profile.db`
+- PostgreSQL data is persisted in a named Docker volume (`postgres_data`); initialisation SQL must exist at `./postgres/init.sql`.
 
-- `ANTHROPIC_API_KEY`
-- `GH_TOKEN`
-- `SENDGRID_API_KEY`
+### GitHub Actions CI/CD Workflows
 
-The workflows trigger automatically:
+All five AI delivery tools are triggered automatically or via manual dispatch:
 
-| Workflow | Trigger |
-|---|---|
-| Tool 1 — Code Review | PR open/sync, every Monday 08:00 UTC, manual |
-| Tool 2 — Tech Docs | Push to `main`, every Sunday 06:00 UTC, manual |
-| Tool 3 — Business Docs | Version tag (`v*`), manual |
-| Tool 4 — Auto Testing | PR open/sync on source files, every Wednesday 07:00 UTC, manual |
-| Tool 5 — UAT | `release/*` branch creation, manual |
+| Workflow | Trigger | Manual dispatch |
+|---|---|---|
+| Tool 1 — Code Review | PR open/sync, Monday 08:00 UTC | Yes (`review_mode`: `repo` or `pr`) |
+| Tool 2 — Tech Docs | Push to `main`, Sunday 06:00 UTC | Yes |
+| Tool 3 — Business Docs | Push of `v*` tag, | Yes (`project_name`, `release_version`) |
+| Tool 4 — Auto Testing | PR open/sync on source files, Wednesday 07:00 UTC | Yes (`test_mode`: `generate` or `gap-analysis`) |
+| Tool 5 — UAT | `release/*` branch creation | Yes (`uat_mode`, `release_version`, stories, results path) |
 
-All tool outputs are written to the `ai-delivery-outputs` repository under the same GitHub organisation.
+Required GitHub repository secrets for CI/CD:
+
+```
+ANTHROPIC_API_KEY
+GH_TOKEN
+SENDGRID_API_KEY
+```
 
 ---
 
@@ -189,16 +209,15 @@ All tool outputs are written to the `ai-delivery-outputs` repository under the s
 
 Extracted from code comments:
 
-- **Redis persistence** (`backend/agent/graph.py`): Redis is currently a local Docker container. Memory does not persist across serverless backend instances. Needs migration to an external managed Redis service (e.g. Azure Cache for Redis or a dedicated Redis container with persistent volumes).
-
-- **Additional LLM providers** (`backend/modules/LLMS.py`): `azure` and `openai` entries in the model mapper are stubbed as `None` and will raise `ValueError` if requested. Azure OpenAI and OpenAI support have not been implemented yet.
-
-- **LLM provider extensibility** (`backend/modules/LLMS.py`): Comment `# TODO: add more providers here` indicates the model mapper is intended to grow.
-
-- **Frontend lifespan handler** (`backend/main.py`): The FastAPI `lifespan` context manager is commented out, meaning any startup/shutdown logic it was intended to contain is not running.
-
-- **UAT escalation path** (`tool5_uat.py` system prompt): `[TODO: fill in team contacts]` — the escalation section of generated runbooks has no real contacts defined.
-
-- **`shared.py` truncation**: The `send_email` and `email_html` functions and the `write_audit_entry` function are referenced throughout the codebase but their implementations are truncated in the provided source. [TODO: confirm these functions are fully implemented in the actual file.]
-
-- **`tool2_tech_docs.py` truncation**: The `build_index` function references variable `r` which appears to be a truncation artefact (`{owner}/{r`). [TODO: confirm the actual variable name in the source.]
+| Location | Issue / TODO |
+|---|---|
+| `backend/agent/graph.py` | **TODO:** Migrate Redis to an external service (e.g. Azure Cache for Redis, dedicated Redis container) so that memory persists across serverless backend instances. |
+| `backend/modules/LLMS.py` | **TODO:** Add more LLM providers (Azure OpenAI and plain OpenAI are configured as `None` and will raise `ValueError` if requested). |
+| `backend/agent/graph.py` | The `azure` and `openai` entries in `LLMS.model_mapper` are `None` — calling them raises `ValueError: Unsupported or unconfigured model provider`. |
+| `backend/main.py` | Lifespan context manager for the FastAPI app is commented out (`# @asynccontextmanager / async def lifespan`). |
+| `docker-compose.yml` | PostgreSQL credentials (`chainlit`/`chainlit`) are hardcoded — not suitable for production. |
+| `backend/modules/LLMS.py` | Model name `gemini-3-flash-preview` — verify this is a valid/current Google model identifier. |
+| General | No test files found in the repository; test coverage is `0%` until the AI-generated tests (Tool 4) are reviewed and committed. |
+| CI scripts (`shared.py`) | `send_email`, `email_html`, and `write_audit_entry` are imported in tool scripts but their implementations are truncated in the provided files — [TODO: confirm these functions are fully implemented in `shared.py`]. |
+| General | No IaC files found — [TODO: how is this application deployed to a cloud environment?] |
+| `tool5_uat.py` | Escalation path in runbook template is marked `[TODO: fill in team contacts]`. |
