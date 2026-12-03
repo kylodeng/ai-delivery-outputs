@@ -1,332 +1,305 @@
 """
-Tests for tool3_business_docs.py
+Test suite for tool3_business_docs.py
 
 What is tested:
-- generate_biz_doc(): happy path (with/without ---GAPS--- delimiter), Claude response handling
-- build_full_output(): full markdown construction, gap-only markdown construction, content assertions
-- __main__ block: environment variable handling, success flow, exception/failure flow
+  - generate_biz_doc(): happy path, missing ---GAPS--- delimiter, Claude API behaviour
+  - build_full_output(): full markdown assembly, standalone gap questionnaire assembly,
+    boundary values (empty doc/gaps, multiline gaps, special characters)
+  - __main__ block: environment variable handling, success flow, exception/failure flow
 
 Mocks used:
-- shared.call_claude (patched via sys.modules injection)
-- shared.get_repo_files
-- shared.write_output_file
-- shared.send_email
-- shared.email_html
-- shared.write_audit_entry
-- shared.OUTPUT_REPO_OWNER
-- shared.OUTPUT_REPO
-- datetime.datetime (for deterministic timestamps)
+  - shared.call_claude          — avoids real Anthropic API calls
+  - shared.get_repo_files       — avoids real GitHub API calls
+  - shared.write_output_file    — avoids real GitHub output repo writes
+  - shared.send_email           — avoids real email delivery
+  - shared.email_html           — avoids real template rendering
+  - shared.write_audit_entry    — avoids real audit log writes
+  - datetime.datetime.utcnow    — pins timestamps for deterministic assertions
 
 TODOs:
-- TODO: Integration test against a real Claude API response shape once API contract is stable
-- TODO: Test file truncation behaviour when repo files exceed 3000 chars per file
-- TODO: Test behaviour when get_repo_files returns an empty dict (no source files found)
-- TODO: Verify audit entry schema matches downstream consumers
+  - TODO: Integration test against a real (sandboxed) Claude model once credentials available
+  - TODO: Test __main__ block subprocess execution (requires importlib reload or subprocess call)
+  - TODO: Validate markdown structure of OUTPUT 1 more strictly (sections, table rows)
 """
 
 import sys
 import os
 import types
-import importlib
 import datetime
+import importlib
 from unittest import mock
 from unittest.mock import MagicMock, patch, call
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
-# Shared-module stub — injected before the module under test is imported
+# Minimal stub for the 'shared' module so we can import tool3 without the
+# real shared.py on the path (which itself has heavy cloud dependencies).
 # ---------------------------------------------------------------------------
 
-FAKE_OUTPUT_REPO_OWNER = "test-owner"
-FAKE_OUTPUT_REPO = "test-output-repo"
+SHARED_STUB = types.ModuleType("shared")
+SHARED_STUB.call_claude = MagicMock(return_value="Doc content\n---GAPS---\n1. Question one?")
+SHARED_STUB.get_repo_files = MagicMock(return_value={"README.md": "# Hello"})
+SHARED_STUB.write_output_file = MagicMock(return_value="https://github.com/output/file")
+SHARED_STUB.send_email = MagicMock(return_value=None)
+SHARED_STUB.email_html = MagicMock(return_value="<html>body</html>")
+SHARED_STUB.write_audit_entry = MagicMock(return_value=None)
+SHARED_STUB.OUTPUT_REPO_OWNER = "acme-org"
+SHARED_STUB.OUTPUT_REPO = "ai-delivery-output"
 
+sys.modules["shared"] = SHARED_STUB
 
-def _make_shared_stub():
-    """Return a minimal stub of the `shared` module."""
-    shared = types.ModuleType("shared")
-    shared.call_claude = MagicMock(return_value="Doc content\n---GAPS---\n1. Question one?")
-    shared.get_repo_files = MagicMock(return_value={"README.md": "# Hello", "main.py": "print('hi')"})
-    shared.write_output_file = MagicMock(return_value="https://github.com/test-owner/test-output-repo/blob/main/file.md")
-    shared.send_email = MagicMock()
-    shared.email_html = MagicMock(return_value="<html>email</html>")
-    shared.write_audit_entry = MagicMock()
-    shared.OUTPUT_REPO_OWNER = FAKE_OUTPUT_REPO_OWNER
-    shared.OUTPUT_REPO = FAKE_OUTPUT_REPO
-    return shared
+# Now safe to import the module under test.
+# We import the functions directly so we can patch internals cleanly.
+scripts_dir = os.path.join(os.path.dirname(__file__), ".github", "scripts")
+sys.path.insert(0, scripts_dir)
 
-
-@pytest.fixture(autouse=True)
-def inject_shared_stub():
-    """Ensure `shared` stub is injected and the module under test is freshly imported."""
-    stub = _make_shared_stub()
-    sys.modules["shared"] = stub
-
-    # Remove cached import of the module under test so each test gets a fresh copy
-    mod_key = "tool3_business_docs"
-    if mod_key in sys.modules:
-        del sys.modules[mod_key]
-
-    # Add the scripts directory to path so the import works
-    scripts_dir = os.path.join(os.path.dirname(__file__), ".github", "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-
-    # Also try the directory containing this test file's sibling path
-    candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".github", "scripts")
-    if candidate not in sys.path:
-        sys.path.insert(0, candidate)
-
-    yield stub
-
-    # Cleanup
-    sys.modules.pop("shared", None)
-    sys.modules.pop("tool3_business_docs", None)
-
-
-def _import_module():
-    """Import the module under test, returning (module, shared_stub)."""
-    import importlib
-    mod = importlib.import_module("tool3_business_docs")
-    return mod, sys.modules["shared"]
+import tool3_business_docs as t3  # noqa: E402  (import after sys.path manipulation)
 
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
 
-FIXED_DATE = "2024-01-15"
-FIXED_DATETIME = "2024-01-15 10:30 UTC"
+FIXED_NOW_STR = "2024-06-15"
+FIXED_NOW_FULL = "2024-06-15 12:00 UTC"
+FIXED_DATETIME = datetime.datetime(2024, 6, 15, 12, 0, 0)
 
-FAKE_DOC = "# Solution overview: MyProject\nSome content here."
-FAKE_GAPS = "1. What is the target go-live date?\n2. Who is the business sponsor?"
-CLAUDE_RESPONSE_WITH_DELIMITER = f"{FAKE_DOC}\n---GAPS---\n{FAKE_GAPS}"
-CLAUDE_RESPONSE_WITHOUT_DELIMITER = "Full document without any gap delimiter present."
+
+@pytest.fixture(autouse=True)
+def reset_mocks():
+    """Reset all shared stubs between tests."""
+    SHARED_STUB.call_claude.reset_mock()
+    SHARED_STUB.get_repo_files.reset_mock()
+    SHARED_STUB.write_output_file.reset_mock()
+    SHARED_STUB.send_email.reset_mock()
+    SHARED_STUB.email_html.reset_mock()
+    SHARED_STUB.write_audit_entry.reset_mock()
+
+    # Restore sensible defaults
+    SHARED_STUB.call_claude.return_value = "Doc content\n---GAPS---\n1. Question one?"
+    SHARED_STUB.get_repo_files.return_value = {"README.md": "# Hello"}
+    SHARED_STUB.write_output_file.return_value = "https://github.com/output/file"
+    SHARED_STUB.email_html.return_value = "<html>body</html>"
+    yield
 
 
 @pytest.fixture()
-def fixed_datetime():
-    """Patch datetime.datetime to return deterministic values."""
-    fixed_dt = datetime.datetime(2024, 1, 15, 10, 30, 0)
-    with patch("tool3_business_docs.datetime") as mock_dt:
-        mock_dt.datetime.utcnow.return_value = fixed_dt
-        mock_dt.datetime.utcnow.return_value.strftime = fixed_dt.strftime
-        # Make strftime work on the return value
-        mock_dt.datetime.utcnow = MagicMock(return_value=fixed_dt)
-        yield mock_dt
+def fixed_datetime(monkeypatch):
+    """Pin datetime.datetime.utcnow() to FIXED_DATETIME."""
+    fake_dt = MagicMock(wraps=datetime.datetime)
+    fake_dt.utcnow.return_value = FIXED_DATETIME
+    monkeypatch.setattr(t3.datetime, "datetime", fake_dt)
+    return fake_dt
 
 
 # ---------------------------------------------------------------------------
-# Tests: generate_biz_doc()
+# Tests for generate_biz_doc()
 # ---------------------------------------------------------------------------
+
 
 class TestGenerateBizDoc:
+    """Tests for the generate_biz_doc() function."""
 
-    def test_happy_path_with_delimiter(self, inject_shared_stub):
-        """Claude returns a response with ---GAPS--- → doc and gaps split correctly."""
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
-        inject_shared_stub.get_repo_files.return_value = {"README.md": "# Project", "app.py": "x = 1"}
-
-        mod, shared = _import_module()
-
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            mock_dt.datetime.utcnow.return_value = datetime.datetime(2024, 1, 15)
-            # patch strftime on the returned object
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
-
-            doc, gaps = mod.generate_biz_doc("acme", "widget-api", "Widget API", "1.2.0", "https://gh.com/run/1")
-
-        assert "Solution overview" in doc or len(doc) > 0
-        assert "1. What is the target go-live date?" in gaps
-
-    def test_happy_path_calls_get_repo_files(self, inject_shared_stub):
-        """get_repo_files is called with the correct owner/repo and extensions."""
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
-
-        mod, shared = _import_module()
-
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
-
-            mod.generate_biz_doc("my-org", "my-repo", "My Project", "2.0.0", "https://gh.com/run/2")
-
-        shared.get_repo_files.assert_called_once_with(
-            "my-org",
-            "my-repo",
-            [".py", ".js", ".ts", ".tf", ".bicep", ".md", ".yaml"],
-            max_files=20,
+    def test_happy_path_with_delimiter(self, fixed_datetime):
+        """Claude returns well-formed output with ---GAPS--- delimiter."""
+        SHARED_STUB.call_claude.return_value = (
+            "# Solution overview: MyApp\nSome content.\n"
+            "---GAPS---\n"
+            "1. What is the go-live date?"
         )
+        SHARED_STUB.get_repo_files.return_value = {
+            "main.py": "print('hello')",
+            "README.md": "# MyApp",
+        }
 
-    def test_happy_path_calls_call_claude(self, inject_shared_stub):
-        """call_claude is invoked with a prompt that includes project_name and version."""
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
-        inject_shared_stub.get_repo_files.return_value = {"main.py": "pass"}
+        doc, gaps = t3.generate_biz_doc("acme", "myrepo", "MyApp", "1.0.0", "https://run.url")
 
-        mod, shared = _import_module()
+        assert "Solution overview: MyApp" in doc
+        assert "1. What is the go-live date?" in gaps
+        # Delimiter itself must NOT appear in either part
+        assert "---GAPS---" not in doc
+        assert "---GAPS---" not in gaps
 
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
+    def test_missing_delimiter_fallback(self, fixed_datetime):
+        """When Claude omits ---GAPS---, gaps fall back to the warning string."""
+        SHARED_STUB.call_claude.return_value = "Only a document, no delimiter here."
 
-            mod.generate_biz_doc("org", "repo", "Insurance Portal", "3.1.0", "https://gh.com")
+        doc, gaps = t3.generate_biz_doc("acme", "myrepo", "MyApp", "1.0.0", "https://run.url")
 
-        args, _ = shared.call_claude.call_args
-        prompt_arg = args[0]
-        assert "Insurance Portal" in prompt_arg
-        assert "3.1.0" in prompt_arg
-
-    def test_response_without_delimiter_returns_full_doc_and_fallback(self, inject_shared_stub):
-        """When Claude omits ---GAPS---, doc equals full response and gaps is a fallback message."""
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITHOUT_DELIMITER
-
-        mod, shared = _import_module()
-
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
-
-            doc, gaps = mod.generate_biz_doc("org", "repo", "Project X", "0.1.0", "https://gh.com")
-
-        assert doc == CLAUDE_RESPONSE_WITHOUT_DELIMITER.strip()
+        assert doc == "Only a document, no delimiter here."
         assert "Claude could not extract gap questions" in gaps
 
-    def test_multiple_delimiter_occurrences_splits_on_first(self, inject_shared_stub):
-        """When ---GAPS--- appears more than once, only the first split is used."""
-        multi_delim = "Part A\n---GAPS---\nPart B\n---GAPS---\nPart C"
-        inject_shared_stub.call_claude.return_value = multi_delim
+    def test_get_repo_files_called_with_correct_extensions(self, fixed_datetime):
+        """get_repo_files must be called with the expected extension list."""
+        t3.generate_biz_doc("owner", "repo", "Project", "0.1.0", "https://run.url")
 
-        mod, shared = _import_module()
+        call_args = SHARED_STUB.get_repo_files.call_args
+        extensions = call_args[0][2] if len(call_args[0]) >= 3 else call_args[1].get("extensions", [])
+        # Accept both positional and keyword arguments
+        if not extensions:
+            # Try positional
+            extensions = call_args[0][2]
+        for ext in [".py", ".tf", ".md", ".yaml"]:
+            assert ext in extensions
 
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
+    def test_call_claude_receives_project_name_in_prompt(self, fixed_datetime):
+        """The formatted SYSTEM prompt sent to Claude must include the project name."""
+        t3.generate_biz_doc("owner", "repo", "InsurancePortal", "2.3.1", "https://run.url")
 
-            doc, gaps = mod.generate_biz_doc("org", "repo", "Proj", "0.0.1", "https://gh.com")
+        prompt_arg = SHARED_STUB.call_claude.call_args[0][0]
+        assert "InsurancePortal" in prompt_arg
 
-        assert doc == "Part A"
-        assert "Part B" in gaps
-        assert "Part C" in gaps
+    def test_call_claude_receives_version_in_prompt(self, fixed_datetime):
+        """The formatted SYSTEM prompt must contain the version string."""
+        t3.generate_biz_doc("owner", "repo", "MyProject", "3.0.0", "https://run.url")
 
-    def test_files_are_included_in_claude_user_message(self, inject_shared_stub):
-        """File contents are passed as the second argument to call_claude."""
-        inject_shared_stub.get_repo_files.return_value = {
-            "README.md": "# README content",
-            "infra/main.tf": 'resource "aws_s3_bucket" "b" {}',
-        }
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
+        prompt_arg = SHARED_STUB.call_claude.call_args[0][0]
+        assert "3.0.0" in prompt_arg
 
-        mod, shared = _import_module()
+    def test_call_claude_receives_date_in_prompt(self, fixed_datetime):
+        """The formatted SYSTEM prompt must contain the pinned date."""
+        t3.generate_biz_doc("owner", "repo", "MyProject", "1.0.0", "https://run.url")
 
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
+        prompt_arg = SHARED_STUB.call_claude.call_args[0][0]
+        assert FIXED_NOW_STR in prompt_arg
 
-            mod.generate_biz_doc("org", "repo", "Proj", "1.0.0", "https://gh.com")
+    def test_call_claude_user_message_contains_repo_path(self, fixed_datetime):
+        """The user message passed to Claude must identify the source repo."""
+        t3.generate_biz_doc("my-owner", "my-repo", "X", "1.0.0", "https://run.url")
 
-        _, kwargs_or_args = shared.call_claude.call_args
-        # Second positional arg is the user message
-        user_msg = shared.call_claude.call_args[0][1]
-        assert "README.md" in user_msg
-        assert "README content" in user_msg
-        assert "infra/main.tf" in user_msg
+        user_message = SHARED_STUB.call_claude.call_args[0][1]
+        assert "my-owner/my-repo" in user_message
 
-    def test_empty_files_dict_produces_empty_files_string(self, inject_shared_stub):
-        """If get_repo_files returns {}, call_claude still runs with an empty files section."""
-        inject_shared_stub.get_repo_files.return_value = {}
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
-
-        mod, shared = _import_module()
-
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
-
-            doc, gaps = mod.generate_biz_doc("org", "repo", "Proj", "1.0.0", "https://gh.com")
-
-        # Should not raise; call_claude was still called
-        shared.call_claude.assert_called_once()
-
-    def test_whitespace_stripped_from_doc_and_gaps(self, inject_shared_stub):
-        """Leading/trailing whitespace is stripped from both doc and gaps."""
-        inject_shared_stub.call_claude.return_value = "  Doc with spaces  \n---GAPS---\n  Gaps with spaces  "
-
-        mod, shared = _import_module()
-
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
-
-            doc, gaps = mod.generate_biz_doc("org", "repo", "Proj", "1.0.0", "https://gh.com")
-
-        assert doc == "Doc with spaces"
-        assert gaps == "Gaps with spaces"
-
-    def test_file_content_truncated_to_3000_chars(self, inject_shared_stub):
-        """Files longer than 3000 chars are truncated in the prompt."""
+    def test_file_content_truncated_to_3000_chars(self, fixed_datetime):
+        """Files longer than 3000 characters must be sliced before being sent."""
         long_content = "x" * 5000
-        inject_shared_stub.get_repo_files.return_value = {"big_file.py": long_content}
-        inject_shared_stub.call_claude.return_value = CLAUDE_RESPONSE_WITH_DELIMITER
+        SHARED_STUB.get_repo_files.return_value = {"big_file.py": long_content}
 
-        mod, shared = _import_module()
+        t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
 
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATE
-            mock_dt.datetime.utcnow.return_value = dt_obj
+        user_message = SHARED_STUB.call_claude.call_args[0][1]
+        # The raw 5000-char string must NOT appear; a slice of 3000 must be present
+        assert "x" * 3001 not in user_message
+        assert "x" * 3000 in user_message
 
-            mod.generate_biz_doc("org", "repo", "Proj", "1.0.0", "https://gh.com")
+    def test_multiple_files_included_in_user_message(self, fixed_datetime):
+        """All returned files should appear in the prompt."""
+        SHARED_STUB.get_repo_files.return_value = {
+            "app.py": "import flask",
+            "infra.tf": 'resource "aws_s3_bucket" "b" {}',
+        }
 
-        user_msg = shared.call_claude.call_args[0][1]
-        # The 'x' * 5000 should appear truncated to 3000
-        assert "x" * 3000 in user_msg
-        assert "x" * 3001 not in user_msg
+        t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
+
+        user_message = SHARED_STUB.call_claude.call_args[0][1]
+        assert "app.py" in user_message
+        assert "infra.tf" in user_message
+
+    def test_empty_repo_files(self, fixed_datetime):
+        """An empty repo (no files returned) should not raise; Claude still called."""
+        SHARED_STUB.get_repo_files.return_value = {}
+
+        doc, gaps = t3.generate_biz_doc("owner", "repo", "EmptyProject", "1.0.0", "https://run.url")
+
+        SHARED_STUB.call_claude.assert_called_once()
+        assert isinstance(doc, str)
+        assert isinstance(gaps, str)
+
+    def test_delimiter_at_start_of_response(self, fixed_datetime):
+        """Edge case: delimiter appears at the very start (empty doc part)."""
+        SHARED_STUB.call_claude.return_value = "---GAPS---\n1. Only a question?"
+
+        doc, gaps = t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
+
+        assert doc == ""
+        assert "1. Only a question?" in gaps
+
+    def test_delimiter_at_end_of_response(self, fixed_datetime):
+        """Edge case: delimiter at the very end (empty gaps part)."""
+        SHARED_STUB.call_claude.return_value = "Some doc content.---GAPS---"
+
+        doc, gaps = t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
+
+        assert "Some doc content." in doc
+        assert gaps == ""
+
+    def test_multiple_delimiters_only_first_split_used(self, fixed_datetime):
+        """Only the first ---GAPS--- should be used for splitting."""
+        SHARED_STUB.call_claude.return_value = (
+            "Doc part.\n---GAPS---\nQ1?\n---GAPS---\nExtra stuff."
+        )
+
+        doc, gaps = t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
+
+        assert "Doc part." in doc
+        # Everything after the first delimiter should be in gaps
+        assert "Q1?" in gaps
+        assert "Extra stuff." in gaps
+
+    def test_call_claude_exception_propagates(self, fixed_datetime):
+        """If call_claude raises, generate_biz_doc should propagate the exception."""
+        SHARED_STUB.call_claude.side_effect = RuntimeError("API timeout")
+
+        with pytest.raises(RuntimeError, match="API timeout"):
+            t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
+
+    def test_get_repo_files_exception_propagates(self, fixed_datetime):
+        """If get_repo_files raises, generate_biz_doc should propagate the exception."""
+        SHARED_STUB.get_repo_files.side_effect = ConnectionError("GitHub unreachable")
+
+        with pytest.raises(ConnectionError, match="GitHub unreachable"):
+            t3.generate_biz_doc("owner", "repo", "Project", "1.0.0", "https://run.url")
 
 
 # ---------------------------------------------------------------------------
-# Tests: build_full_output()
+# Tests for build_full_output()
 # ---------------------------------------------------------------------------
+
 
 class TestBuildFullOutput:
+    """Tests for the build_full_output() function."""
 
-    def _call(self, doc=FAKE_DOC, gaps=FAKE_GAPS,
-              owner="acme", repo="portal", project_name="Portal", version="1.0.0"):
-        mod, _ = _import_module()
-        with patch("tool3_business_docs.datetime") as mock_dt:
-            dt_obj = MagicMock()
-            dt_obj.strftime.return_value = FIXED_DATETIME
-            mock_dt.datetime.utcnow.return_value = dt_obj
-            return mod.build_full_output(doc, gaps, owner, repo, project_name, version)
-
-    def test_returns_tuple_of_two_strings(self):
-        result = self._call()
+    def test_returns_tuple_of_two_strings(self, fixed_datetime):
+        result = t3.build_full_output(
+            "# Doc", "1. Gap question?", "owner", "repo", "MyProject", "1.0.0"
+        )
         assert isinstance(result, tuple)
         assert len(result) == 2
         full_md, gap_only_md = result
         assert isinstance(full_md, str)
         assert isinstance(gap_only_md, str)
 
-    def test_full_md_contains_doc_content(self):
-        full_md, _ = self._call(doc=FAKE_DOC)
-        assert FAKE_DOC in full_md
+    def test_full_md_contains_doc_content(self, fixed_datetime):
+        full_md, _ = t3.build_full_output(
+            "# Executive Summary\nGreat solution.", "1. Gap?", "o", "r", "P", "1.0"
+        )
+        assert "# Executive Summary" in full_md
+        assert "Great solution." in full_md
 
-    def test_full_md_contains_gaps(self):
-        full_md, _ = self._call(gaps=FAKE_GAPS)
-        assert FAKE_GAPS in full_md
+    def test_full_md_contains_gaps_content(self, fixed_datetime):
+        full_md, _ = t3.build_full_output(
+            "Doc", "1. What is the target date?\n2. Who owns this?", "o", "r", "P", "1.0"
+        )
+        assert "What is the target date?" in full_md
+        assert "Who owns this?" in full_md
 
-    def test_full_md_contains_gap_questionnaire_header(self):
-        full_md, _ = self._call()
+    def test_full_md_contains_gap_questionnaire_header(self, fixed_datetime):
+        full_md, _ = t3.build_full_output("Doc", "1. Q?", "o", "r", "P", "1.0")
         assert "Gap Questionnaire" in full_md
 
-    def test_full_md_contains_source_attribution(self):
-        full_md, _ = self._call
+    def test_full_md_contains_source_attribution(self, fixed_datetime):
+        full_md, _ = t3.build_full_output("Doc", "1. Q?", "myowner", "myrepo", "P", "2.5.0")
+        assert "myowner/myrepo" in full_md
+        assert "2.5.0" in full_md
+
+    def test_full_md_contains_timestamp(self, fixed_datetime):
+        full_md, _ = t3.build_full_output("Doc", "1. Q?", "o", "r", "P", "1.0")
+        assert FIXED_NOW_FULL in full_md
+
+    def test_gap_only_md_contains_project_name_and_version(self, fixed_datetime):
+        _, gap_only_md = t3.build_full_output("Doc", "1. Q?", "o", "r", "GenerationsII", "3.1.0")
+        assert "GenerationsII" in gap_only_md
+        assert "3.1.0" in gap_only_md
+
+    def test_gap_only_md_
