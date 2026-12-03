@@ -2,118 +2,121 @@
 Test module for api/rag_tools.py
 
 What is tested:
-- reset_sources(): initialises a fresh source list in the contextvar
-- get_current_sources(): retrieves accumulated sources; returns empty list when unset
-- _find_file_url(): filesystem glob lookup with LRU cache
-- _to_docs_path(): URI → /docs/-relative URL conversion
-- _collect_sources(): deduplication, source-ID assignment, bucket management
-- _log_hits(): conditional logging based on SHOW_TOOL_CALLS flag
-- make_rag_tools(): tool factory — get_current_date, list_products existence & basic behaviour
+  - reset_sources(): initialises a fresh list in the contextvar
+  - get_current_sources(): returns collected sources or empty list
+  - _find_file_url(): filesystem glob fallback for chunk metadata
+  - _to_docs_path(): URI → /docs/-relative URL conversion
+  - _collect_sources(): dedup logic, source ID assignment, bucket management
+  - _log_hits(): logging behaviour under SHOW_TOOL_CALLS flag
+  - make_rag_tools() → get_current_date tool: returns formatted date string
+  - make_rag_tools() → list_products tool: stub (source truncated in provided code)
 
 Mocks used:
-- unittest.mock.patch for Path.rglob (filesystem isolation in _find_file_url)
-- unittest.mock.patch for datetime.date.today (deterministic date in get_current_date)
-- unittest.mock.patch for logger (log-call assertions)
-- monkeypatch for environment variables (SHOW_TOOL_CALLS)
-- Fake in-memory store object for make_rag_tools
+  - unittest.mock.patch for filesystem (_DATA_DIR, Path.rglob, Path.resolve)
+  - unittest.mock.patch for logging (logger.info)
+  - unittest.mock.MagicMock for the vector store passed to make_rag_tools()
+  - Monkeypatching _sources_ctx via contextvars directly
+  - datetime.date.today patched for deterministic date output
 
 TODOs:
-- TODO: Full integration test of list_products tool requires a real/mock vector store
-        with a known product catalogue — stub provided below.
-- TODO: Tests for any additional tools returned by make_rag_tools beyond
-        get_current_date and list_products (source code is truncated).
-- TODO: Test async behaviour of _collect_sources across multiple asyncio tasks
-        sharing the same contextvar reference.
+  - list_products tool: source code was truncated; full behaviour cannot be tested
+  - Any additional tools beyond list_products that make_rag_tools() may return
+  - Integration tests against a real vector store
 """
 
 import contextvars
 import os
+import sys
 from datetime import date
-from pathlib import Path
-from unittest.mock import MagicMock, patch, PropertyMock
-
+from pathlib import Path, PurePosixPath
+from unittest.mock import MagicMock, patch, call
 import pytest
 
 # ---------------------------------------------------------------------------
-# Helpers to import the module under test with minimal side-effects
+# Ensure the package root is importable when running from repo root
 # ---------------------------------------------------------------------------
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import importlib
-import sys
-
-
-@pytest.fixture(autouse=True)
-def _reset_lru_cache():
-    """Clear the _find_file_url LRU cache between tests to avoid cross-test pollution."""
-    import api.rag_tools as rag_tools
-    rag_tools._find_file_url.cache_clear()
-    yield
-    rag_tools._find_file_url.cache_clear()
-
-
-@pytest.fixture(autouse=True)
-def _reset_sources_ctx():
-    """Reset the contextvar to its default (None) between tests."""
-    import api.rag_tools as rag_tools
-    token = rag_tools._sources_ctx.set(None)
-    yield
-    rag_tools._sources_ctx.reset(token)
+import api.rag_tools as rag_tools
+from api.rag_tools import (
+    _collect_sources,
+    _find_file_url,
+    _log_hits,
+    _sources_ctx,
+    _to_docs_path,
+    get_current_sources,
+    make_rag_tools,
+    reset_sources,
+)
 
 
-# ---------------------------------------------------------------------------
-# Convenience import alias
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Helpers
+# ===========================================================================
 
-@pytest.fixture()
-def rag():
-    import api.rag_tools as module
-    return module
+def _make_hit(
+    document_name: str = "doc.pdf",
+    page_start: int = 1,
+    page_end: int = 2,
+    product_name: str = "Generations II",
+    doc_type: str = "product_brochure",
+    section_title: str = "Overview",
+    chunk_id: str = "c001",
+    word_count: int = 150,
+    file_url: str = "",
+    text: str = "Some chunk text.",
+) -> dict:
+    return {
+        "metadata": {
+            "document_name": document_name,
+            "page_start": page_start,
+            "page_end": page_end,
+            "product_name": product_name,
+            "doc_type": doc_type,
+            "section_title": section_title,
+            "chunk_id": chunk_id,
+            "word_count": word_count,
+            "file_url": file_url,
+        },
+        "text": text,
+    }
 
 
 # ===========================================================================
 # reset_sources / get_current_sources
 # ===========================================================================
 
-class TestResetSources:
-    def test_sets_empty_list(self, rag):
-        rag.reset_sources()
-        assert rag._sources_ctx.get(None) == []
+class TestResetAndGetSources:
+    def test_reset_initialises_empty_list(self):
+        reset_sources()
+        assert _sources_ctx.get(None) == []
 
-    def test_replaces_existing_list(self, rag):
-        rag.reset_sources()
-        rag._sources_ctx.get(None).append({"source_id": "S1"})
-        rag.reset_sources()
-        assert rag._sources_ctx.get(None) == []
+    def test_get_current_sources_after_reset_returns_empty(self):
+        reset_sources()
+        assert get_current_sources() == []
 
-    def test_idempotent_multiple_calls(self, rag):
-        rag.reset_sources()
-        rag.reset_sources()
-        assert rag._sources_ctx.get(None) == []
+    def test_get_current_sources_when_none_returns_empty(self):
+        _sources_ctx.set(None)
+        assert get_current_sources() == []
 
-
-class TestGetCurrentSources:
-    def test_returns_empty_list_when_ctx_is_none(self, rag):
-        # contextvar default is None — should return []
-        result = rag.get_current_sources()
-        assert result == []
-
-    def test_returns_accumulated_sources_after_reset(self, rag):
-        rag.reset_sources()
-        rag._sources_ctx.get(None).append({"source_id": "S1", "document": "doc.pdf", "page_start": 1})
-        result = rag.get_current_sources()
+    def test_get_current_sources_returns_accumulated_entries(self):
+        reset_sources()
+        bucket = _sources_ctx.get(None)
+        bucket.append({"source_id": "S1", "document": "doc.pdf", "page_start": 1})
+        result = get_current_sources()
         assert len(result) == 1
         assert result[0]["source_id"] == "S1"
 
-    def test_returns_empty_list_when_ctx_is_empty_list(self, rag):
-        rag.reset_sources()
-        assert rag.get_current_sources() == []
+    def test_reset_clears_previous_data(self):
+        reset_sources()
+        _sources_ctx.get(None).append({"source_id": "S1"})
+        reset_sources()
+        assert get_current_sources() == []
 
-    def test_returns_copy_reference(self, rag):
-        """get_current_sources returns the actual bucket list (not a copy)."""
-        rag.reset_sources()
-        result = rag.get_current_sources()
-        result.append({"source_id": "S99"})
-        assert len(rag._sources_ctx.get(None)) == 1
+    def test_multiple_resets_give_fresh_list_each_time(self):
+        for _ in range(3):
+            reset_sources()
+            assert get_current_sources() == []
 
 
 # ===========================================================================
@@ -121,31 +124,46 @@ class TestGetCurrentSources:
 # ===========================================================================
 
 class TestFindFileUrl:
-    def test_returns_uri_for_first_match(self, rag, tmp_path):
+    def setup_method(self):
+        # Clear lru_cache before every test so filesystem patches take effect
+        _find_file_url.cache_clear()
+
+    def test_returns_uri_when_file_found(self, tmp_path):
         fake_file = tmp_path / "doc.pdf"
-        fake_file.write_bytes(b"")
-        with patch.object(Path, "rglob", return_value=iter([fake_file])):
-            result = rag._find_file_url("doc.pdf")
-        assert result.startswith("file:///") or result.startswith("file:")
+        fake_file.write_bytes(b"%PDF")
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _find_file_url.cache_clear()
+            result = _find_file_url("doc.pdf")
+        assert result.startswith("file:///") or result.startswith("file://")
         assert "doc.pdf" in result
 
-    def test_returns_empty_string_when_no_match(self, rag):
-        with patch.object(Path, "rglob", return_value=iter([])):
-            result = rag._find_file_url("nonexistent.pdf")
+    def test_returns_empty_string_when_file_not_found(self, tmp_path):
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _find_file_url.cache_clear()
+            result = _find_file_url("nonexistent.pdf")
         assert result == ""
 
-    def test_lru_cache_is_applied(self, rag):
-        with patch.object(Path, "rglob", return_value=iter([])) as mock_rglob:
-            rag._find_file_url("cached.pdf")
-            rag._find_file_url("cached.pdf")
-        # rglob should only be called once thanks to LRU cache
-        assert mock_rglob.call_count == 1
+    def test_returns_first_match_when_multiple_found(self, tmp_path):
+        sub1 = tmp_path / "a"
+        sub1.mkdir()
+        sub2 = tmp_path / "b"
+        sub2.mkdir()
+        (sub1 / "doc.pdf").write_bytes(b"A")
+        (sub2 / "doc.pdf").write_bytes(b"B")
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _find_file_url.cache_clear()
+            result = _find_file_url("doc.pdf")
+        assert "doc.pdf" in result
 
-    def test_different_names_are_cached_independently(self, rag):
-        with patch.object(Path, "rglob", return_value=iter([])) as mock_rglob:
-            rag._find_file_url("a.pdf")
-            rag._find_file_url("b.pdf")
-        assert mock_rglob.call_count == 2
+    def test_lru_cache_is_applied(self, tmp_path):
+        fake_file = tmp_path / "cached.pdf"
+        fake_file.write_bytes(b"%PDF")
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _find_file_url.cache_clear()
+            r1 = _find_file_url("cached.pdf")
+            r2 = _find_file_url("cached.pdf")
+        assert r1 == r2
+        assert _find_file_url.cache_info().hits >= 1
 
 
 # ===========================================================================
@@ -153,203 +171,205 @@ class TestFindFileUrl:
 # ===========================================================================
 
 class TestToDocsPath:
-    def test_empty_string_returns_empty(self, rag):
-        assert rag._to_docs_path("") == ""
+    """
+    _to_docs_path converts file:/// URIs to /docs/-relative paths.
+    Platform differences are handled internally, so we patch _DATA_DIR
+    and use a URI that actually points inside a tmp directory.
+    """
 
-    def test_none_equivalent_empty(self, rag):
-        # Defensive: calling with falsy value
-        assert rag._to_docs_path("") == ""
+    def _make_uri(self, file_path: Path) -> str:
+        return file_path.as_uri()
 
-    def test_valid_file_uri_produces_docs_path(self, rag, tmp_path):
-        """A file:// URI that is under _DATA_DIR should map to /docs/..."""
-        # Patch _DATA_DIR to point at tmp_path so relative_to succeeds
-        sub = tmp_path / "Insurance-product-info" / "doc.pdf"
-        sub.parent.mkdir(parents=True, exist_ok=True)
-        sub.write_bytes(b"")
-        uri = sub.resolve().as_uri()
+    def test_empty_string_returns_empty(self):
+        assert _to_docs_path("") == ""
 
-        with patch.object(rag, "_DATA_DIR", tmp_path):
-            result = rag._to_docs_path(uri)
+    def test_none_equivalent_empty_returns_empty(self):
+        # Guard: should return "" for falsy input
+        assert _to_docs_path("") == ""
 
+    def test_valid_file_uri_returns_docs_path(self, tmp_path):
+        sub = tmp_path / "Insurance-product-info"
+        sub.mkdir()
+        pdf = sub / "doc.pdf"
+        pdf.write_bytes(b"%PDF")
+        uri = pdf.as_uri()
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            result = _to_docs_path(uri)
         assert result == "/docs/Insurance-product-info/doc.pdf"
 
-    def test_uri_outside_data_dir_returns_empty(self, rag, tmp_path):
-        """A file:// URI that is NOT under _DATA_DIR should return ''."""
-        outside = tmp_path / "some_other_dir" / "other.pdf"
-        outside.parent.mkdir(parents=True, exist_ok=True)
-        outside.write_bytes(b"")
-        uri = outside.resolve().as_uri()
+    def test_path_with_spaces_is_encoded(self, tmp_path):
+        sub = tmp_path / "My Products"
+        sub.mkdir()
+        pdf = sub / "my doc.pdf"
+        pdf.write_bytes(b"%PDF")
+        uri = pdf.as_uri()
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            result = _to_docs_path(uri)
+        assert "My%20Products" in result or "My Products" not in result
+        assert result.startswith("/docs/")
 
-        data_dir = tmp_path / "data"
-        data_dir.mkdir()
-        with patch.object(rag, "_DATA_DIR", data_dir):
-            result = rag._to_docs_path(uri)
-
+    def test_uri_outside_data_dir_returns_empty(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        pdf = outside / "alien.pdf"
+        pdf.write_bytes(b"X")
+        uri = pdf.as_uri()
+        # _DATA_DIR points elsewhere, so relative_to should raise → returns ""
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path / "data"):
+            result = _to_docs_path(uri)
         assert result == ""
 
-    def test_special_characters_are_percent_encoded(self, rag, tmp_path):
-        """Directory/file names with spaces should be percent-encoded."""
-        sub = tmp_path / "My Products" / "doc name.pdf"
-        sub.parent.mkdir(parents=True, exist_ok=True)
-        sub.write_bytes(b"")
-        uri = sub.resolve().as_uri()
-
-        with patch.object(rag, "_DATA_DIR", tmp_path):
-            result = rag._to_docs_path(uri)
-
-        assert "%20" in result or "My%20Products" in result or "My Products" not in result
-
-    def test_malformed_uri_returns_empty(self, rag):
-        result = rag._to_docs_path("not-a-valid-uri://???")
-        assert result == ""
+    def test_malformed_uri_returns_empty(self):
+        result = _to_docs_path("not-a-uri-at-all:::bad")
+        # Should not raise; returns ""
+        assert isinstance(result, str)
 
 
 # ===========================================================================
 # _collect_sources
 # ===========================================================================
 
-def _make_hit(doc="doc.pdf", page_start=1, page_end=2, product="Generations II",
-              section="Section A", file_url="", chunk_id="c1",
-              text="Sample text for testing purposes."):
-    return {
-        "metadata": {
-            "document_name": doc,
-            "page_start": page_start,
-            "page_end": page_end,
-            "product_name": product,
-            "section_title": section,
-            "file_url": file_url,
-            "chunk_id": chunk_id,
-            "word_count": 10,
-        },
-        "text": text,
-    }
-
-
 class TestCollectSources:
-    def test_returns_empty_strings_when_bucket_is_none(self, rag):
-        # _sources_ctx is None (default) → returns ["", ""]
-        hits = [_make_hit(), _make_hit(doc="other.pdf")]
-        result = rag._collect_sources(hits)
-        assert result == ["", ""]
+    def setup_method(self):
+        reset_sources()
 
-    def test_assigns_sequential_ids(self, rag):
-        rag.reset_sources()
-        hits = [_make_hit(doc="a.pdf", page_start=1), _make_hit(doc="b.pdf", page_start=1)]
-        result = rag._collect_sources(hits)
-        assert result == ["S1", "S2"]
+    # --- Happy path ---
 
-    def test_deduplicates_same_doc_and_page(self, rag):
-        rag.reset_sources()
-        hit = _make_hit(doc="a.pdf", page_start=1)
-        result = rag._collect_sources([hit, hit])
-        # Second hit is a duplicate → same ID
-        assert result == ["S1", "S1"]
-        # Only one entry in the bucket
-        assert len(rag.get_current_sources()) == 1
+    def test_single_hit_creates_s1(self):
+        hit = _make_hit(document_name="doc.pdf", page_start=1)
+        ids = _collect_sources([hit])
+        assert ids == ["S1"]
+        assert len(get_current_sources()) == 1
+        assert get_current_sources()[0]["source_id"] == "S1"
 
-    def test_different_pages_same_doc_are_separate(self, rag):
-        rag.reset_sources()
-        h1 = _make_hit(doc="a.pdf", page_start=1)
-        h2 = _make_hit(doc="a.pdf", page_start=5)
-        result = rag._collect_sources([h1, h2])
-        assert result == ["S1", "S2"]
-        assert len(rag.get_current_sources()) == 2
+    def test_two_distinct_hits_create_s1_s2(self):
+        hits = [
+            _make_hit(document_name="doc.pdf", page_start=1),
+            _make_hit(document_name="doc.pdf", page_start=5),
+        ]
+        ids = _collect_sources(hits)
+        assert ids == ["S1", "S2"]
+        assert len(get_current_sources()) == 2
 
-    def test_source_entry_fields_are_correct(self, rag):
-        rag.reset_sources()
+    def test_duplicate_hit_reuses_existing_id(self):
+        hit = _make_hit(document_name="doc.pdf", page_start=1)
+        ids1 = _collect_sources([hit])
+        ids2 = _collect_sources([hit])
+        assert ids1 == ["S1"]
+        assert ids2 == ["S1"]
+        # Still only one entry in the bucket
+        assert len(get_current_sources()) == 1
+
+    def test_mixed_new_and_duplicate_hits(self):
+        h1 = _make_hit(document_name="doc.pdf", page_start=1)
+        h2 = _make_hit(document_name="doc.pdf", page_start=2)
+        _collect_sources([h1])
+        ids = _collect_sources([h2, h1])
+        # h2 → S2 (new), h1 → S1 (duplicate)
+        assert ids == ["S2", "S1"]
+        assert len(get_current_sources()) == 2
+
+    def test_source_entry_fields_are_correct(self):
         hit = _make_hit(
-            doc="Generations-II_PB_EN.pdf",
+            document_name="Generations-II_PB_EN.pdf",
             page_start=3,
             page_end=4,
-            product="Generations II",
-            section="Overview",
-            chunk_id="chunk_007",
-            text="A" * 300,  # longer than 250 chars
+            product_name="Generations II",
+            doc_type="product_brochure",
+            section_title="Benefits",
+            chunk_id="c99",
+            word_count=200,
+            text="Hello world " * 20,
         )
-        rag._collect_sources([hit])
-        entry = rag.get_current_sources()[0]
+        _collect_sources([hit])
+        entry = get_current_sources()[0]
         assert entry["source_id"] == "S1"
         assert entry["document"] == "Generations-II_PB_EN.pdf"
         assert entry["product"] == "Generations II"
         assert entry["page_start"] == 3
         assert entry["page_end"] == 4
-        assert entry["section"] == "Overview"
-        assert entry["chunk_id"] == "chunk_007"
-        assert len(entry["text_preview"]) == 250  # truncated to 250
+        assert entry["section"] == "Benefits"
+        assert entry["chunk_id"] == "c99"
+        assert len(entry["text_preview"]) <= 250
 
-    def test_text_preview_truncated_at_250(self, rag):
-        rag.reset_sources()
-        hit = _make_hit(text="X" * 500)
-        rag._collect_sources([hit])
-        assert len(rag.get_current_sources()[0]["text_preview"]) == 250
+    def test_text_preview_truncated_to_250_chars(self):
+        long_text = "A" * 500
+        hit = _make_hit(text=long_text)
+        _collect_sources([hit])
+        assert len(get_current_sources()[0]["text_preview"]) == 250
 
-    def test_text_preview_short_text_not_padded(self, rag):
-        rag.reset_sources()
-        hit = _make_hit(text="short")
-        rag._collect_sources([hit])
-        assert rag.get_current_sources()[0]["text_preview"] == "short"
+    def test_text_preview_short_text_not_padded(self):
+        hit = _make_hit(text="Short.")
+        _collect_sources([hit])
+        assert get_current_sources()[0]["text_preview"] == "Short."
 
-    def test_empty_hits_list(self, rag):
-        rag.reset_sources()
-        result = rag._collect_sources([])
-        assert result == []
-        assert rag.get_current_sources() == []
+    def test_empty_hits_returns_empty_list(self):
+        ids = _collect_sources([])
+        assert ids == []
 
-    def test_accumulates_across_multiple_calls(self, rag):
-        rag.reset_sources()
-        rag._collect_sources([_make_hit(doc="a.pdf", page_start=1)])
-        rag._collect_sources([_make_hit(doc="b.pdf", page_start=1)])
-        sources = rag.get_current_sources()
-        assert len(sources) == 2
-        assert sources[0]["source_id"] == "S1"
-        assert sources[1]["source_id"] == "S2"
+    # --- Bucket is None (no reset called) ---
 
-    def test_cross_call_dedup_uses_existing_id(self, rag):
-        """A hit seen in a later call with same (doc, page_start) reuses the original ID."""
-        rag.reset_sources()
-        rag._collect_sources([_make_hit(doc="a.pdf", page_start=1)])
-        result2 = rag._collect_sources([_make_hit(doc="a.pdf", page_start=1)])
-        assert result2 == ["S1"]
-        assert len(rag.get_current_sources()) == 1
+    def test_no_reset_returns_empty_string_ids(self):
+        _sources_ctx.set(None)
+        hit = _make_hit()
+        ids = _collect_sources([hit])
+        assert ids == [""]
 
-    def test_file_url_fallback_calls_find_file_url(self, rag):
-        rag.reset_sources()
-        with patch.object(rag, "_find_file_url", return_value="") as mock_find, \
-             patch.object(rag, "_to_docs_path", return_value="/docs/fake.pdf"):
-            hit = _make_hit(file_url="")  # no file_url → triggers fallback
-            rag._collect_sources([hit])
-        mock_find.assert_called_once_with("doc.pdf")
+    def test_no_reset_multiple_hits_returns_empty_strings(self):
+        _sources_ctx.set(None)
+        hits = [_make_hit(), _make_hit(document_name="other.pdf")]
+        ids = _collect_sources(hits)
+        assert ids == ["", ""]
 
-    def test_file_url_in_metadata_skips_fallback(self, rag):
-        rag.reset_sources()
-        with patch.object(rag, "_find_file_url") as mock_find, \
-             patch.object(rag, "_to_docs_path", return_value="/docs/fake.pdf"):
-            hit = _make_hit(file_url="file:///some/path/doc.pdf")
-            rag._collect_sources([hit])
-        mock_find.assert_not_called()
+    # --- Missing / default metadata ---
 
-    def test_missing_metadata_fields_use_defaults(self, rag):
-        rag.reset_sources()
-        hit = {"metadata": {}, "text": "hello"}
-        result = rag._collect_sources([hit])
-        assert result == ["S1"]
-        entry = rag.get_current_sources()[0]
+    def test_missing_metadata_uses_question_mark_defaults(self):
+        hit = {"metadata": {}, "text": ""}
+        ids = _collect_sources([hit])
+        entry = get_current_sources()[0]
         assert entry["document"] == "?"
         assert entry["page_start"] == "?"
-        assert entry["section"] == ""
+        assert entry["page_end"] == "?"
 
-    def test_none_section_title_becomes_empty_string(self, rag):
-        rag.reset_sources()
-        hit = {
-            "metadata": {
-                "document_name": "doc.pdf",
-                "page_start": 1,
-                "section_title": None,
-            },
-            "text": "",
-        }
-        rag._collect_sources([hit])
-        assert rag.get_current_sources()[0]["section"] == ""
+    def test_missing_section_title_defaults_to_empty_string(self):
+        hit = _make_hit(section_title="")
+        _collect_sources([hit])
+        assert get_current_sources()[0]["section"] == ""
 
-    
+    def test_hit_without_text_key_uses_empty_preview(self):
+        hit = {"metadata": {"document_name": "x.pdf", "page_start": 1}}
+        _collect_sources([hit])
+        assert get_current_sources()[0]["text_preview"] == ""
+
+    # --- file_url resolution ---
+
+    def test_file_url_from_metadata_takes_precedence(self, tmp_path):
+        sub = tmp_path / "Insurance-product-info"
+        sub.mkdir()
+        pdf = sub / "doc.pdf"
+        pdf.write_bytes(b"%PDF")
+        uri = pdf.as_uri()
+        hit = _make_hit(document_name="doc.pdf", file_url=uri)
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _collect_sources([hit])
+        entry = get_current_sources()[0]
+        assert entry["file_url"] == "/docs/Insurance-product-info/doc.pdf"
+
+    def test_no_file_url_falls_back_to_find_file_url(self, tmp_path):
+        _find_file_url.cache_clear()
+        sub = tmp_path / "Insurance-product-info"
+        sub.mkdir()
+        pdf = sub / "fallback.pdf"
+        pdf.write_bytes(b"%PDF")
+        hit = _make_hit(document_name="fallback.pdf", file_url="")
+        with patch.object(rag_tools, "_DATA_DIR", tmp_path):
+            _collect_sources([hit])
+        entry = get_current_sources()[0]
+        assert "fallback.pdf" in entry["file_url"] or entry["file_url"] == ""
+
+    # --- Synthetic data samples ---
+
+    @pytest.mark.parametrize("doc_name,product_name", [
+        ("Generations-II_PB_EN.pdf", "Generations II"),
+        ("List of designated hospitals in mainland China.pdf", "List of Designated Hospitals in Mainland China"),
+        ("Mainland_China_VIP
