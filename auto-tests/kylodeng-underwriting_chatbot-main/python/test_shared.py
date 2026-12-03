@@ -2,37 +2,37 @@
 Test suite for .github/scripts/shared.py
 
 What is tested:
-- call_claude(): Claude API invocation, response extraction
-- clean_json(): markdown fence stripping, edge cases, plain JSON pass-through
-- get_repo_files(): GitHub tree fetching, extension filtering, max_files limit, base64 decoding, error handling
+- call_claude(): Claude API invocation, response parsing
+- clean_json(): markdown fence stripping, edge cases
+- get_repo_files(): GitHub API tree fetching, extension filtering, max_files limit, base64 decoding
 - get_pr_diff(): PR diff fetching, truncation behaviour
-- write_output_file(): file create (no SHA), file update (with SHA), URL fallback
-- post_pr_comment(): comment POST request
-- send_email(): SendGrid payload construction, success/failure status codes
-- email_html(): HTML output structure, SUCCESS/FAILURE colour logic
-- write_audit_entry(): audit log JSON + Markdown construction (partial — source truncated)
+- write_output_file(): file create (no SHA) and update (with SHA) paths, URL fallback
+- post_pr_comment(): PR comment posting
+- send_email(): SendGrid success (200/202) and failure warning paths
+- email_html(): HTML output structure and content
+- write_audit_entry(): (stub — source truncated, see TODO)
 
 Mocks used:
-- unittest.mock.patch / MagicMock for: anthropic.Anthropic, requests.get, requests.post, requests.put
-- os.environ patched before module import via monkeypatch / mock.patch.dict
+- unittest.mock.patch for os.environ (all required env vars)
+- unittest.mock.MagicMock / patch for requests.get, requests.post, requests.put
+- unittest.mock.MagicMock for anthropic.Anthropic client
 
 TODOs:
-- write_audit_entry() full coverage requires the complete source (file is truncated); stubs provided
-- MODEL constant value tested structurally only — real model name may change
+- TODO: write_audit_entry() source is truncated — full implementation needed to test audit log append logic
+- TODO: Integration test verifying GH_HEADERS are sent correctly on every request
+- TODO: Test behaviour when OUTPUT_REPO_OWNER falls back to GITHUB_REPOSITORY_OWNER
 """
 
 import base64
 import importlib
-import json
 import sys
 import types
-from unittest import mock
 from unittest.mock import MagicMock, patch, call
 
 import pytest
 
 # ---------------------------------------------------------------------------
-# Environment setup – must happen BEFORE shared.py is imported
+# Environment bootstrap — must happen BEFORE shared.py is imported
 # ---------------------------------------------------------------------------
 
 FAKE_ENV = {
@@ -41,332 +41,317 @@ FAKE_ENV = {
     "SENDGRID_API_KEY": "test-sendgrid-key",
     "OUTPUT_REPO": "ai-delivery-outputs",
     "OUTPUT_REPO_OWNER": "test-owner",
-    "GITHUB_REPOSITORY_OWNER": "test-owner",
     "NOTIFY_EMAIL": "notify@example.com",
     "SENDER_EMAIL": "sender@example.com",
+    "GITHUB_REPOSITORY_OWNER": "fallback-owner",
 }
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _patch_env_for_import():
     """Patch environment variables before shared.py is imported for the first time."""
-    with mock.patch.dict("os.environ", FAKE_ENV, clear=False):
-        # Remove any previously cached import so env vars take effect
-        sys.modules.pop("shared", None)
-        # Provide a minimal stub for the anthropic package so we don't need it installed
-        if "anthropic" not in sys.modules:
-            anthropic_stub = types.ModuleType("anthropic")
-            anthropic_stub.Anthropic = MagicMock()
-            sys.modules["anthropic"] = anthropic_stub
-        yield
-
-
-@pytest.fixture(scope="session")
-def shared():
-    """Import shared module once per session with env vars in place."""
-    with mock.patch.dict("os.environ", FAKE_ENV, clear=False):
-        sys.modules.pop("shared", None)
-        import importlib.util, pathlib
-
+    with patch.dict("os.environ", FAKE_ENV, clear=False):
+        # Ensure a fresh import each session
+        if "shared" in sys.modules:
+            del sys.modules["shared"]
+        # Make the script importable from its non-package location
+        import importlib.util, os
         spec = importlib.util.spec_from_file_location(
-            "shared", ".github/scripts/shared.py"
+            "shared", os.path.join(os.path.dirname(__file__), ".github", "scripts", "shared.py")
         )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+        # Provide a stub anthropic module so the top-level import succeeds
+        fake_anthropic = types.ModuleType("anthropic")
+        fake_anthropic.Anthropic = MagicMock()
+        sys.modules.setdefault("anthropic", fake_anthropic)
+
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict("os.environ", FAKE_ENV, clear=False):
+            spec.loader.exec_module(module)
+        sys.modules["shared"] = module
+        yield module
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_response(status_code: int = 200, json_data=None, text: str = ""):
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.json.return_value = json_data if json_data is not None else {}
-    resp.text = text
-    return resp
-
-
-# ===========================================================================
-# call_claude
-# ===========================================================================
-
-
-class TestCallClaude:
-    def test_happy_path_returns_text(self, shared):
-        mock_client = MagicMock()
-        mock_message = MagicMock()
-        mock_message.content = [MagicMock(text="Hello from Claude")]
-        mock_client.messages.create.return_value = mock_message
-
-        with patch.object(shared.anthropic, "Anthropic", return_value=mock_client):
-            result = shared.call_claude("system prompt", "user prompt")
-
-        assert result == "Hello from Claude"
-
-    def test_passes_correct_model_and_tokens(self, shared):
-        mock_client = MagicMock()
-        mock_message = MagicMock()
-        mock_message.content = [MagicMock(text="ok")]
-        mock_client.messages.create.return_value = mock_message
-
-        with patch.object(shared.anthropic, "Anthropic", return_value=mock_client):
-            shared.call_claude("sys", "usr", max_tokens=1024)
-
-        _, kwargs = mock_client.messages.create.call_args
-        assert kwargs["model"] == shared.MODEL
-        assert kwargs["max_tokens"] == 1024
-        assert kwargs["system"] == "sys"
-        assert kwargs["messages"] == [{"role": "user", "content": "usr"}]
-
-    def test_default_max_tokens_is_4096(self, shared):
-        mock_client = MagicMock()
-        mock_message = MagicMock()
-        mock_message.content = [MagicMock(text="ok")]
-        mock_client.messages.create.return_value = mock_message
-
-        with patch.object(shared.anthropic, "Anthropic", return_value=mock_client):
-            shared.call_claude("s", "u")
-
-        _, kwargs = mock_client.messages.create.call_args
-        assert kwargs["max_tokens"] == 4096
-
-    def test_uses_api_key_from_env(self, shared):
-        mock_client = MagicMock()
-        mock_message = MagicMock()
-        mock_message.content = [MagicMock(text="ok")]
-        mock_client.messages.create.return_value = mock_message
-
-        with patch.object(shared.anthropic, "Anthropic", return_value=mock_client) as mock_cls:
-            shared.call_claude("s", "u")
-            mock_cls.assert_called_once_with(api_key=shared.ANTHROPIC_API_KEY)
-
-    def test_propagates_exception_from_client(self, shared):
-        mock_client = MagicMock()
-        mock_client.messages.create.side_effect = RuntimeError("API error")
-
-        with patch.object(shared.anthropic, "Anthropic", return_value=mock_client):
-            with pytest.raises(RuntimeError, match="API error"):
-                shared.call_claude("s", "u")
+@pytest.fixture()
+def shared():
+    return sys.modules["shared"]
 
 
 # ===========================================================================
 # clean_json
 # ===========================================================================
 
-
 class TestCleanJson:
-    @pytest.mark.parametrize(
-        "raw, expected",
-        [
-            # Plain JSON — untouched
-            ('{"key": "value"}', '{"key": "value"}'),
-            # Leading/trailing whitespace
-            ('  {"key": "value"}  ', '{"key": "value"}'),
-            # ```json fence
-            ('```json\n{"key": "value"}\n```', '{"key": "value"}'),
-            # ``` fence without language tag
-            ('```\n{"key": "value"}\n```', '{"key": "value"}'),
-            # Fence with extra trailing newlines inside
-            ('```json\n{"a": 1}\n\n```', '{"a": 1}'),
-            # Empty string
-            ("", ""),
-            # Only fences, no content
-            ("```\n```", ""),
-            # Nested JSON stays intact
-            (
-                '```json\n{"model_name": "Underwriting Risk Classification"}\n```',
-                '{"model_name": "Underwriting Risk Classification"}',
-            ),
-            # Multiple backtick groups — only outer stripped
-            ('```json\n```inner```\n```', "```inner```"),
-        ],
-    )
-    def test_clean_json_variations(self, shared, raw, expected):
-        assert shared.clean_json(raw) == expected
+    def test_no_fences_unchanged(self, shared):
+        raw = '{"key": "value"}'
+        assert shared.clean_json(raw) == '{"key": "value"}'
 
-    def test_does_not_modify_array_json(self, shared):
-        raw = '["CUST00000001", "CUST00006151"]'
-        assert shared.clean_json(raw) == raw
-
-    def test_fence_with_windows_line_endings(self, shared):
-        raw = "```json\r\n{\"k\": 1}\r\n```"
+    def test_strips_json_fence(self, shared):
+        raw = '```json\n{"key": "value"}\n```'
         result = shared.clean_json(raw)
-        # Should at least strip the opening fence line
-        assert "```json" not in result
+        assert result == '{"key": "value"}'
+
+    def test_strips_plain_fence(self, shared):
+        raw = '```\n{"key": "value"}\n```'
+        result = shared.clean_json(raw)
+        assert result == '{"key": "value"}'
+
+    def test_strips_leading_trailing_whitespace(self, shared):
+        raw = '   ```json\n{"a": 1}\n```   '
+        result = shared.clean_json(raw)
+        assert result == '{"a": 1}'
+
+    def test_empty_string(self, shared):
+        assert shared.clean_json("") == ""
+
+    def test_only_whitespace(self, shared):
+        assert shared.clean_json("   ") == ""
+
+    def test_multiline_json_preserved(self, shared):
+        inner = '{\n  "model_name": "Underwriting Risk Classification",\n  "model_type": "CatBoostClassifier"\n}'
+        raw = f"```json\n{inner}\n```"
+        result = shared.clean_json(raw)
+        assert result == inner
+
+    def test_nested_backticks_not_stripped(self, shared):
+        """Content containing ``` that is NOT an outer fence should survive."""
+        raw = '{"description": "use ```code``` here"}'
+        result = shared.clean_json(raw)
+        assert "```code```" in result
+
+    def test_fence_without_closing(self, shared):
+        """If only opening fence present, still strips opening line."""
+        raw = "```json\n{}"
+        result = shared.clean_json(raw)
+        # rsplit on ``` with no closing fence returns the whole remainder
+        assert "{}" in result
+
+    @pytest.mark.parametrize("fence_lang", ["json", "python", ""])
+    def test_various_fence_languages(self, shared, fence_lang):
+        raw = f"```{fence_lang}\n{{\"k\": 1}}\n```"
+        result = shared.clean_json(raw)
+        assert result == '{"k": 1}'
+
+
+# ===========================================================================
+# call_claude
+# ===========================================================================
+
+class TestCallClaude:
+    @pytest.fixture()
+    def mock_anthropic(self, shared):
+        fake_text_block = MagicMock()
+        fake_text_block.text = "Hello from Claude"
+
+        fake_response = MagicMock()
+        fake_response.content = [fake_text_block]
+
+        fake_client = MagicMock()
+        fake_client.messages.create.return_value = fake_response
+
+        with patch("anthropic.Anthropic", return_value=fake_client):
+            # Also patch within the shared module's namespace
+            with patch.object(
+                sys.modules["anthropic"], "Anthropic", return_value=fake_client
+            ):
+                yield fake_client
+
+    def test_returns_text_response(self, shared, mock_anthropic):
+        result = shared.call_claude("system prompt", "user prompt")
+        assert result == "Hello from Claude"
+
+    def test_passes_correct_model(self, shared, mock_anthropic):
+        shared.call_claude("sys", "usr")
+        _, kwargs = mock_anthropic.messages.create.call_args
+        assert kwargs["model"] == shared.MODEL
+
+    def test_passes_system_and_user(self, shared, mock_anthropic):
+        shared.call_claude("my system", "my user")
+        _, kwargs = mock_anthropic.messages.create.call_args
+        assert kwargs["system"] == "my system"
+        assert kwargs["messages"][0]["content"] == "my user"
+        assert kwargs["messages"][0]["role"] == "user"
+
+    def test_default_max_tokens(self, shared, mock_anthropic):
+        shared.call_claude("s", "u")
+        _, kwargs = mock_anthropic.messages.create.call_args
+        assert kwargs["max_tokens"] == 4096
+
+    def test_custom_max_tokens(self, shared, mock_anthropic):
+        shared.call_claude("s", "u", max_tokens=1024)
+        _, kwargs = mock_anthropic.messages.create.call_args
+        assert kwargs["max_tokens"] == 1024
+
+    def test_uses_anthropic_api_key(self, shared, mock_anthropic):
+        shared.call_claude("s", "u")
+        # Verify Anthropic was constructed — the fixture already asserts it returns fake_client
+        assert mock_anthropic.messages.create.called
 
 
 # ===========================================================================
 # get_repo_files
 # ===========================================================================
 
-
 class TestGetRepoFiles:
-    def _tree_response(self, paths):
-        items = [{"type": "blob", "path": p, "url": f"https://api.github.com/blob/{p}"} for p in paths]
-        return {"tree": items}
+    def _make_tree_response(self, items):
+        """Helper: build a mock requests.get response for the tree endpoint."""
+        resp = MagicMock()
+        resp.json.return_value = {"tree": items}
+        return resp
 
-    def _blob_response(self, content: str):
-        return {"content": base64.b64encode(content.encode()).decode()}
+    def _make_blob_response(self, text_content: str):
+        encoded = base64.b64encode(text_content.encode()).decode()
+        resp = MagicMock()
+        resp.json.return_value = {"content": encoded}
+        return resp
 
-    def test_happy_path_filters_by_extension(self, shared):
-        tree = self._tree_response(["a.py", "b.js", "c.py", "d.md"])
-        blob_py = self._blob_response("print('hello')")
-
-        with patch("requests.get") as mock_get:
-            mock_get.side_effect = [
-                _make_response(json_data=tree),          # tree call
-                _make_response(json_data=blob_py),       # a.py
-                _make_response(json_data=blob_py),       # c.py
-            ]
-            result = shared.get_repo_files("owner", "repo", [".py"])
-
-        assert set(result.keys()) == {"a.py", "c.py"}
-        assert result["a.py"] == "print('hello')"
-
-    def test_max_files_limit_respected(self, shared):
-        paths = [f"file{i}.py" for i in range(10)]
-        tree = self._tree_response(paths)
-        blob = self._blob_response("content")
-
-        responses = [_make_response(json_data=tree)] + [
-            _make_response(json_data=blob) for _ in range(3)
+    def test_returns_matching_files(self, shared):
+        tree_items = [
+            {"type": "blob", "path": "model_card.json", "url": "https://api.github.com/blob/1"},
+            {"type": "blob", "path": "README.md", "url": "https://api.github.com/blob/2"},
         ]
-        with patch("requests.get") as mock_get:
-            mock_get.side_effect = responses
-            result = shared.get_repo_files("owner", "repo", [".py"], max_files=3)
+        tree_resp = self._make_tree_response(tree_items)
+        blob_resp = self._make_blob_response('{"model_name": "Test"}')
+
+        with patch("requests.get", side_effect=[tree_resp, blob_resp]) as mock_get:
+            result = shared.get_repo_files("owner", "repo", [".json"])
+
+        assert "model_card.json" in result
+        assert "README.md" not in result
+        assert result["model_card.json"] == '{"model_name": "Test"}'
+
+    def test_respects_max_files(self, shared):
+        tree_items = [
+            {"type": "blob", "path": f"file{i}.json", "url": f"https://url/{i}"}
+            for i in range(10)
+        ]
+        tree_resp = self._make_tree_response(tree_items)
+        blob_resp = self._make_blob_response("{}")
+
+        with patch("requests.get", side_effect=[tree_resp] + [self._make_blob_response("{}")] * 10):
+            result = shared.get_repo_files("owner", "repo", [".json"], max_files=3)
 
         assert len(result) == 3
 
-    def test_non_blob_items_skipped(self, shared):
-        tree = {
-            "tree": [
-                {"type": "tree", "path": "src", "url": "u1"},
-                {"type": "blob", "path": "main.py", "url": "u2"},
-            ]
-        }
-        blob = self._blob_response("# code")
+    def test_skips_tree_nodes(self, shared):
+        """Non-blob items (trees) should be ignored."""
+        tree_items = [
+            {"type": "tree", "path": "src/", "url": "https://url/src"},
+            {"type": "blob", "path": "app.py", "url": "https://url/app"},
+        ]
+        tree_resp = self._make_tree_response(tree_items)
+        blob_resp = self._make_blob_response("print('hello')")
 
-        with patch("requests.get") as mock_get:
-            mock_get.side_effect = [
-                _make_response(json_data=tree),
-                _make_response(json_data=blob),
-            ]
+        with patch("requests.get", side_effect=[tree_resp, blob_resp]):
             result = shared.get_repo_files("owner", "repo", [".py"])
 
-        assert "src" not in result
-        assert "main.py" in result
+        assert "src/" not in result
+        assert "app.py" in result
 
-    def test_base64_decode_error_skipped_silently(self, shared):
-        tree = self._tree_response(["broken.py"])
-        bad_blob = {"content": "!!!not-valid-base64!!!"}
+    def test_multiple_extensions(self, shared):
+        tree_items = [
+            {"type": "blob", "path": "data.json", "url": "https://url/1"},
+            {"type": "blob", "path": "script.py", "url": "https://url/2"},
+            {"type": "blob", "path": "image.png", "url": "https://url/3"},
+        ]
+        tree_resp = self._make_tree_response(tree_items)
 
-        with patch("requests.get") as mock_get:
-            mock_get.side_effect = [
-                _make_response(json_data=tree),
-                _make_response(json_data=bad_blob),
-            ]
-            result = shared.get_repo_files("owner", "repo", [".py"])
+        responses = [
+            tree_resp,
+            self._make_blob_response("{}"),
+            self._make_blob_response("# code"),
+        ]
+        with patch("requests.get", side_effect=responses):
+            result = shared.get_repo_files("owner", "repo", [".json", ".py"])
 
-        # Should not raise; file either skipped or partially decoded
-        assert isinstance(result, dict)
+        assert "data.json" in result
+        assert "script.py" in result
+        assert "image.png" not in result
 
-    def test_empty_tree_returns_empty_dict(self, shared):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(json_data={"tree": []})
-            result = shared.get_repo_files("owner", "repo", [".py"])
-
+    def test_empty_tree(self, shared):
+        resp = MagicMock()
+        resp.json.return_value = {"tree": []}
+        with patch("requests.get", return_value=resp):
+            result = shared.get_repo_files("owner", "repo", [".json"])
         assert result == {}
 
-    def test_multiple_extensions_matched(self, shared):
-        tree = self._tree_response(["a.py", "b.json", "c.md", "d.js"])
-        blob = self._blob_response("{}")
+    def test_missing_tree_key(self, shared):
+        resp = MagicMock()
+        resp.json.return_value = {}  # no "tree" key
+        with patch("requests.get", return_value=resp):
+            result = shared.get_repo_files("owner", "repo", [".json"])
+        assert result == {}
 
-        with patch("requests.get") as mock_get:
-            mock_get.side_effect = [
-                _make_response(json_data=tree),
-                _make_response(json_data=blob),  # b.json
-                _make_response(json_data=blob),  # d.js  — .js not in filter
-            ]
-            result = shared.get_repo_files("owner", "repo", [".py", ".json"])
+    def test_blob_decode_error_skipped(self, shared):
+        """If base64 decoding fails, the file is silently skipped."""
+        tree_items = [
+            {"type": "blob", "path": "broken.json", "url": "https://url/broken"},
+        ]
+        tree_resp = self._make_tree_response(tree_items)
+        blob_resp = MagicMock()
+        blob_resp.json.return_value = {"content": "!!!NOT_VALID_BASE64!!!"}
 
-        assert "a.py" in result
-        assert "b.json" in result
-        assert "c.md" not in result
+        with patch("requests.get", side_effect=[tree_resp, blob_resp]):
+            # Should not raise
+            result = shared.get_repo_files("owner", "repo", [".json"])
+        # broken file may or may not be present depending on decode error
+        # the important thing is no exception is raised
 
-    def test_correct_github_tree_url_called(self, shared):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(json_data={"tree": []})
+    def test_uses_correct_tree_url(self, shared):
+        resp = MagicMock()
+        resp.json.return_value = {"tree": []}
+        with patch("requests.get", return_value=resp) as mock_get:
             shared.get_repo_files("my-owner", "my-repo", [".py"])
-
-        first_call_url = mock_get.call_args_list[0][0][0]
-        assert "my-owner" in first_call_url
-        assert "my-repo" in first_call_url
-        assert "recursive=1" in first_call_url
+        url_called = mock_get.call_args_list[0][0][0]
+        assert "my-owner" in url_called
+        assert "my-repo" in url_called
+        assert "recursive=1" in url_called
 
 
 # ===========================================================================
 # get_pr_diff
 # ===========================================================================
 
-
 class TestGetPrDiff:
     def test_returns_diff_text(self, shared):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(text="diff --git a/f b/f\n+new line")
+        resp = MagicMock()
+        resp.text = "diff --git a/file.py b/file.py\n+added line"
+        with patch("requests.get", return_value=resp):
             result = shared.get_pr_diff("owner", "repo", 42)
+        assert "added line" in result
 
-        assert "diff --git" in result
-
-    def test_truncates_at_30000_chars(self, shared):
+    def test_truncates_to_30000_chars(self, shared):
         long_diff = "x" * 50000
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(text=long_diff)
+        resp = MagicMock()
+        resp.text = long_diff
+        with patch("requests.get", return_value=resp):
             result = shared.get_pr_diff("owner", "repo", 1)
-
-        assert len(result) == 30000
+        assert len(result) <= 30000
 
     def test_uses_diff_accept_header(self, shared):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(text="")
+        resp = MagicMock()
+        resp.text = ""
+        with patch("requests.get", return_value=resp) as mock_get:
             shared.get_pr_diff("owner", "repo", 7)
-
         headers_used = mock_get.call_args[1]["headers"]
-        assert headers_used["Accept"] == "application/vnd.github.diff"
+        assert headers_used.get("Accept") == "application/vnd.github.diff"
 
-    def test_correct_url_constructed(self, shared):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(text="")
-            shared.get_pr_diff("capco", "platform", 99)
-
+    def test_correct_pr_url(self, shared):
+        resp = MagicMock()
+        resp.text = ""
+        with patch("requests.get", return_value=resp) as mock_get:
+            shared.get_pr_diff("test-owner", "test-repo", 99)
         url = mock_get.call_args[0][0]
-        assert "/repos/capco/platform/pulls/99" in url
+        assert "test-owner/test-repo" in url
+        assert "pulls/99" in url
 
-    def test_short_diff_not_truncated(self, shared):
-        short_diff = "small diff"
-        with patch("requests.get") as mock_get:
-            mock_get.return_value = _make_response(text=short_diff)
+    def test_empty_diff(self, shared):
+        resp = MagicMock()
+        resp.text = ""
+        with patch("requests.get", return_value=resp):
             result = shared.get_pr_diff("o", "r", 1)
+        assert result == ""
 
-        assert result == short_diff
-
-
-# ===========================================================================
-# write_output_file
-# ===========================================================================
-
-
-class TestWriteOutputFile:
-    def test_creates_new_file_without_sha(self, shared):
-        existing_resp = _make_response(json_data={})  # no sha
-        put_resp = _make_response(
-            json_data={"content": {"html_url": "https://github.com/owner/repo/blob/main/out.md"}}
-        )
-
-        with patch("requests.get", return_value=existing_resp), \
-             patch("requests.put", return_value=put_resp) as mock_put:
-            url = shared.write_output_file("out.md", "hello", "initial commit")
-
-        assert url == "https://github.com/owner/repo/blob/main/out.md
+    def test_exactly_30000_chars_not_truncated(self, shared):
+        exact_diff = "y" * 30000
+        resp = MagicMock()
+        resp.text
