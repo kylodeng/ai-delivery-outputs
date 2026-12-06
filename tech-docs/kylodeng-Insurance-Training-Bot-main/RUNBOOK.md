@@ -1,52 +1,39 @@
 # Operational Runbook — Insurance Training Bot (`kylodeng/Insurance-Training-Bot-main`)
 
-> **Last updated:** [TODO: insert date]
-> **Maintained by:** [TODO: fill in team contacts]
-
 ---
 
 ## 1. Service Overview
 
-The Insurance Training Bot is a FastAPI-based web application designed to train new insurance agents in Hong Kong. It operates in two modes: a **Teacher mode**, where a LangGraph agent powered by an LLM (via OpenRouter or a compatible endpoint) guides trainees through insurance concepts, product knowledge, and sales techniques using a Retrieval-Augmented Generation (RAG) pipeline backed by a vector store (Chroma or FAISS); and a **Roleplay mode**, where the agent simulates a realistic Hong Kong customer profile so trainees can practise discovery conversations. Insurance product knowledge is ingested from PDF brochures in `data/Insurance-product-info/` and embedded into the vector store at startup or via a `POST /ingest` endpoint. The application is deployed to **Azure App Service** (two slots: `training-bot-api` and `training-bot-frontend`) via GitHub Actions on every push to `main`, and also ships a suite of five AI-powered DevOps automation tools (code review, tech docs, business docs, auto-testing, and UAT facilitation) that run as separate GitHub Actions workflows.
+The Insurance Training Bot is a FastAPI-based web application that provides AI-powered training for insurance sales agents in a Hong Kong context. It operates in two modes: a **Teacher mode** that delivers interactive coaching sessions (product knowledge, sales techniques, discovery questioning) via a streaming LangGraph agent, and a **Roleplay mode** where the system simulates realistic Hong Kong customer personas for practice conversations. The backend exposes a REST/streaming API and serves a static frontend; it relies on a RAG (Retrieval-Augmented Generation) pipeline built on a local vector store (ChromaDB or FAISS) populated from Sun Life insurance product PDFs. All LLM inference is routed through OpenRouter (default) or a configurable OpenAI-compatible endpoint. The application is deployed as two separate Azure App Service instances — one for the API (`training-bot-api`) and one for the frontend (`training-bot-frontend`) — via GitHub Actions CI/CD on every push to `main`.
 
 ---
 
 ## 2. Health Checks
 
-### 2.1 API Service (`training-bot-api`)
+### API Service
 
 | Check | Command / URL | Expected Result |
 |---|---|---|
-| HTTP liveness | `GET https://<api-host>/docs` | HTTP 200; FastAPI Swagger UI renders |
-| Vector store loaded | Check startup logs for `Vector store loaded (N products)` | `N > 0`; if `N = 0`, run `/ingest` |
-| `/ingest` endpoint | `POST https://<api-host>/ingest` | HTTP 200; no errors in response body |
-| Session persistence | `GET https://<api-host>/sessions` | Returns JSON array (may be empty on fresh deploy) |
-| PDF static files | `GET https://<api-host>/docs/<filename>.pdf` | HTTP 200; PDF bytes returned |
+| API process responding | `curl -f http://<api-host>/docs` | HTTP 200, FastAPI Swagger UI renders |
+| Lifespan startup — vector store loaded | Check startup logs | Log line: `Vector store loaded (N products)` |
+| Session store accessible | `curl http://<api-host>/sessions` | HTTP 200, JSON array (may be empty) |
+| LLM endpoint reachable | `curl -f $OPENAI_URL_BASE/models -H "Authorization: Bearer $API_KEY"` | HTTP 200 |
+| PDF static file serving | `curl -f http://<api-host>/docs/<any-known-pdf-path>` | HTTP 200, PDF bytes |
+| Ingest endpoint | `curl -X POST http://<api-host>/ingest` | HTTP 200 or 202; check logs for chunk count |
 
-### 2.2 Frontend Service (`training-bot-frontend`)
+### Frontend Service
 
-| Check | Command / URL | Expected Result |
+| Check | URL | Expected Result |
 |---|---|---|
-| HTTP liveness | `GET https://<frontend-host>/` | HTTP 200; Chainlit or Vite UI loads |
-| Backend connectivity | Initiate a chat session in the UI | First agent response returned within 30 s |
+| Frontend reachable | `http://<frontend-host>/` | HTTP 200, UI renders |
+| API connectivity from UI | Open browser dev tools → Network tab, send a message | WebSocket or SSE stream connects, tokens appear |
 
-### 2.3 GitHub Actions Pipelines
+### GitHub Actions
 
 | Check | Location | Expected Result |
 |---|---|---|
-| CI / deploy workflow | GitHub → Actions → `Test & Deploy` | Latest run on `main` is green |
-| Vector store populated | Azure App Service logs (Kudu/Log Stream) | `INFO … Vector store loaded` at startup |
-| LLM reachability | Any agent request; check API logs | No `ConnectionError` or `401` from OpenRouter |
-
-### 2.4 Dependency Health
-
-```bash
-# From the app container or local shell
-curl -s -o /dev/null -w "%{http_code}" https://openrouter.ai/api/v1/models
-# Expected: 200
-```
-
-[TODO: Is there a Chroma or FAISS persistence volume mount on Azure App Service, or is the vector store rebuilt on every deploy?]
+| CI pipeline | GitHub → Actions → "Test & Deploy" | Latest run on `main` is green |
+| Vector store populated | Logs of last `/ingest` call or deploy run | No `WARNING: No vector store found` message on startup |
 
 ---
 
@@ -54,279 +41,304 @@ curl -s -o /dev/null -w "%{http_code}" https://openrouter.ai/api/v1/models
 
 | Symptom | Likely Cause | Resolution Steps |
 |---|---|---|
-| Startup log: `No vector store found — run POST /ingest first` | Vector store index file absent (first deploy, or storage not persisted across restarts) | 1. `POST /ingest` via curl or Swagger UI. 2. Confirm `data/` directory is writable on Azure App Service. 3. Check persistent storage is mounted if using FAISS (`LocalFAISSStore`). |
-| Agent returns stale or no product information | Vector store is empty or not loaded at request time | Re-run `POST /ingest`. Check logs for annotation/chunking errors during ingest. |
-| `401 Unauthorized` from LLM calls | `API_KEY` env var missing or rotated | Rotate key in Azure App Service Application Settings → `API_KEY`. Restart the app slot. |
-| `SSL: CERTIFICATE_VERIFY_FAILED` warnings in logs | `httpx.Client(verify=False)` is intentional but upstream proxy may intercept TLS | Expected if behind a corporate proxy. If calls fail entirely, verify network egress from Azure to OpenRouter. [TODO: Is SSL verification intentionally disabled for a proxy reason, or is this a security gap to address?] |
-| `422 Unprocessable Entity` on `/ingest` or session endpoints | Malformed request body | Validate request schema against FastAPI Swagger UI at `/docs`. |
-| GitHub Actions deploy fails: `AZURE_WEBAPP_PUBLISH_PROFILE_API secret missing` | Publish profile secret not set in repo | Re-download publish profile from Azure Portal → App Service → `Get Publish Profile`. Store in GitHub Secrets as `AZURE_WEBAPP_PUBLISH_PROFILE_API` / `_FRONTEND`. |
-| GitHub Actions `Test & Deploy` fails at `uv run pytest` | Test failures or missing dependencies | Check test output in Actions logs. Run `uv sync && uv run pytest tests/ -v` locally to reproduce. |
-| Agent tool calls time out | LLM endpoint slow or rate-limited on OpenRouter free tier | Switch to a paid model tier. Check `OPENAI_MODEL` env var. Increase request timeout in `httpx.AsyncClient`. |
-| Sessions lost after redeploy | `sessions.json` stored locally inside the container | Mount Azure Files share to persist `data/sessions.json` across restarts. [TODO: Is persistent session storage required in production?] |
-| PDF static files return 404 | `data/` directory not deployed with the app | Ensure `data/Insurance-product-info/` is included in the deployment package (not `.gitignore`d). |
-| `ANTHROPIC_API_KEY` missing in GitHub Actions workflows | Secret not set in repo settings | Add `ANTHROPIC_API_KEY` under GitHub → Settings → Secrets and Variables → Actions. |
-| Tool 1–5 AI workflows fail with `KeyError: 'GH_TOKEN'` | GitHub PAT not set | Add `GH_TOKEN` (classic PAT with `repo` scope) to GitHub Actions secrets. |
-| `Model not found` error from LLM | `OPENAI_MODEL` env var points to a deprecated or unavailable model slug | Update `OPENAI_MODEL` in Azure App Settings to a currently available model. |
-| RAG tools return no results for a valid product question | Embedding mismatch or chunk metadata corrupted | Delete the existing vector store index, re-run `/ingest` from scratch. Check `.annot.json` sidecar files for annotation errors. |
+| Startup log: `WARNING: No vector store found — run POST /ingest first` | Vector store index files missing from `data/` directory (first deploy, failed ingest, or storage not persisted) | 1. Ensure PDFs are present in `data/Insurance-product-info/`. 2. `POST /ingest` via API or run `python core/ingest.py`. 3. Confirm log: `index saved (N chunks)`. 4. If on Azure App Service, verify the data directory is on a persistent mount — App Service ephemeral filesystem resets on restart. [TODO: Is the `data/` directory mapped to Azure Files or Blob Storage for persistence?] |
+| Agent returns wrong / hallucinated product details | Vector store stale or not loaded; LLM ignoring tool results | 1. Check logs for `Vector store loaded`. 2. Re-run `/ingest`. 3. Verify `SHOW_TOOL_CALLS=true` and inspect tool call logs. 4. Check that annotation `.annot.json` sidecar files are present alongside PDFs. |
+| `SSL: CERTIFICATE_VERIFY_FAILED` or similar in logs | `httpx.Client(verify=False)` is set but downstream proxy or cert pinning interferes; or a valid cert is now expected | Confirm `verify=False` is intentional for the deployment environment. [TODO: Why is TLS verification disabled? Is there a corporate proxy? Should this be re-enabled in production?] |
+| `401 Unauthorized` from LLM endpoint | `API_KEY` env var missing, expired, or wrong for the configured `OPENAI_URL_BASE` | 1. Check App Service Application Settings for `API_KEY`. 2. Rotate key on OpenRouter/provider dashboard. 3. Restart the App Service. |
+| `404` or empty results from RAG tools | PDF not ingested; product name mismatch in vector store metadata | 1. Run `list_products` tool directly. 2. Re-ingest with `verbose=True` to confirm chunks. 3. Check `.annot.json` sidecar — `relevant: false` pages are skipped. |
+| Session data lost after restart | `sessions.json` written to ephemeral App Service filesystem | 1. Mount persistent storage at `data/sessions.json` path. 2. [TODO: Confirm Azure Files / persistent volume is configured for the API App Service.] |
+| Streaming response hangs or cuts off | LLM timeout; network between App Service and OpenRouter interrupted; `max_tokens` too low | 1. Check `OPENAI_URL_BASE` is reachable from Azure region. 2. Increase `max_tokens` if responses are truncating. 3. Check Azure App Service outbound connection limits. |
+| CORS errors in browser | Frontend origin not in `allow_origins` list in `api/main.py` | Add the production frontend URL to `allow_origins` and redeploy. [TODO: What is the production frontend URL? The current list only contains localhost origins.] |
+| GitHub Actions deploy fails — `AZURE_WEBAPP_PUBLISH_PROFILE_API` secret missing | Secret not set in repository settings | Add publish profile secrets from Azure Portal → App Service → "Get publish profile". |
+| `uv sync` fails in CI | `uv.lock` out of sync with `pyproject.toml` | Run `uv lock` locally, commit `uv.lock`, push. |
+| Annotation LLM calls fail during ingest | `OPENAI_MODEL` / `API_KEY` / `OPENAI_URL_BASE` not set when running `ingest.py` | Ensure `.env` is loaded or env vars are exported before running ingest. |
+| Assessment agent produces incorrect scoring | Roleplay conversation not passed correctly to assessor; customer profile serialisation issue | 1. Check `CustomerProfile.describe()` output in logs. 2. Verify `ainvoke` call passes `profile` and `conversation` fields. [TODO: Where is the assessor agent invoked from in the API routes?] |
 
 ---
 
 ## 4. Deployment Procedure
 
-### 4.1 Prerequisites
+### Prerequisites
 
-- Azure App Service slots created: `training-bot-api` and `training-bot-frontend`
-- GitHub Secrets configured (see §7 Useful Commands for the full list)
-- `uv` installed locally for local testing
-- Python 3.13 (matches CI)
+- Python 3.13 (CI uses 3.13; `uv` manages the venv)
+- `uv` installed (`pip install uv` or `brew install uv`)
+- Azure CLI logged in (`az login`)
+- Repository secrets configured:
+  - `AZURE_WEBAPP_PUBLISH_PROFILE_API`
+  - `AZURE_WEBAPP_PUBLISH_PROFILE_FRONTEND`
+  - `ANTHROPIC_API_KEY` (used by AI tooling workflows)
+  - `GH_TOKEN`
+  - `SENDGRID_API_KEY`
+- Application environment variables set in Azure App Service (Application Settings):
+  - `API_KEY`
+  - `OPENAI_URL_BASE`
+  - `OPENAI_MODEL`
+  - `SHOW_TOOL_CALLS`
+  - [TODO: Full list of required env vars for the API service — are there others?]
 
-### 4.2 Standard Deployment (Push to `main`)
+---
 
-```
-Step 1 — Code review (optional manual gate)
-  Open or merge a PR. Tool 1 (Claude Code Review) posts a review comment automatically.
-
-Step 2 — Merge to main
-  The push to main triggers the "Test & Deploy" workflow automatically.
-
-Step 3 — CI runs tests
-  GitHub Actions: job `test`
-  - Sets up Python 3.13 and uv
-  - Runs: uv sync && uv run pytest tests/ -v
-  - Must pass before deploy jobs proceed.
-
-Step 4 — Parallel deploy
-  Job `deploy-api`:
-    - Runs `uv export --no-dev --format requirements-txt -o requirements.txt`
-    - Deploys to Azure App Service slot `training-bot-api`
-      using secret AZURE_WEBAPP_PUBLISH_PROFILE_API
-
-  Job `deploy-frontend`:
-    - Same export step
-    - Deploys to Azure App Service slot `training-bot-frontend`
-      using secret AZURE_WEBAPP_PUBLISH_PROFILE_FRONTEND
-
-Step 5 — Post-deploy verification
-  - Check Azure App Service log stream for "Vector store loaded"
-  - Run health checks in §2
-  - If vector store is absent: POST /ingest (see §7)
-```
-
-### 4.3 Manual / Hotfix Deployment
+### Standard Deployment (Automated — Recommended)
 
 ```
-Step 1 — Create a hotfix branch from main
-  git checkout main && git pull
-  git checkout -b hotfix/<description>
-
-Step 2 — Make and commit the fix
-  git commit -am "fix: <description>"
-  git push origin hotfix/<description>
-
-Step 3 — Open a PR to main
-  Automated code review (Tool 1) will comment on the PR.
-
-Step 4 — Merge after approval
-  The "Test & Deploy" workflow fires automatically (same as §4.2).
-
-Step 5 — Verify deployment (same as §4.2 Step 5)
+1. Merge changes to the `main` branch via Pull Request.
+2. GitHub Actions triggers "Test & Deploy" workflow automatically.
+3. `test` job runs: pytest against tests/ directory.
+4. On test pass, `deploy-api` and `deploy-frontend` jobs run in parallel.
+5. Both jobs use `azure/webapps-deploy@v3` with the respective publish profile secrets.
+6. Monitor the Actions run at:
+   https://github.com/kylodeng/Insurance-Training-Bot-main/actions
+7. Once green, verify health checks (Section 2).
+8. Test a training session end-to-end in the UI.
 ```
 
-### 4.4 Rollback Steps
+### Manual Deployment (Break-Glass)
+
+```bash
+# 1. Install dependencies and generate requirements.txt
+uv sync
+uv export --no-dev --format requirements-txt -o requirements.txt
+
+# 2. Deploy API to Azure App Service
+az webapp deploy \
+  --resource-group <rg-name> \
+  --name training-bot-api \
+  --src-path . \
+  --type zip
+
+# 3. Deploy Frontend to Azure App Service
+az webapp deploy \
+  --resource-group <rg-name> \
+  --name training-bot-frontend \
+  --src-path . \
+  --type zip
+
+# 4. Restart both services
+az webapp restart --resource-group <rg-name> --name training-bot-api
+az webapp restart --resource-group <rg-name> --name training-bot-frontend
+```
+
+### Ingest / Re-index PDFs (run after adding new product PDFs)
+
+```bash
+# From the repo root, with .env loaded:
+source .env  # or set env vars manually
+python core/ingest.py --pdf-dir data/Insurance-product-info --verbose
+# Or via API endpoint:
+curl -X POST http://<api-host>/ingest
+```
+
+---
+
+### Rollback Steps
 
 ```
-Option A — Azure App Service deployment slot swap (fastest)
-  [TODO: Are staging slots configured? If so:]
-  1. In Azure Portal → training-bot-api → Deployment slots
-  2. Swap production ↔ staging to revert to the previous build instantly.
+1. Identify the last known-good commit SHA:
+   git log --oneline main | head -20
 
-Option B — Redeploy a previous GitHub Actions run
-  1. GitHub → Actions → "Test & Deploy" → find last known-good run
-  2. Click "Re-run jobs" → "Re-run all jobs"
-  3. Verify health checks after re-run completes.
+2. Revert via GitHub (preferred — keeps CI history clean):
+   - Open the bad commit on GitHub → "Revert" button → merge the revert PR.
+   - CI will redeploy the reverted code automatically.
 
-Option C — Git revert and push
-  git revert HEAD --no-edit
-  git push origin main
-  # Triggers CI + deploy automatically
+3. Manual rollback via Azure (immediate, bypasses CI):
+   az webapp deployment slot swap \
+     --resource-group <rg-name> \
+     --name training-bot-api \
+     --slot staging \
+     --target-slot production
+   # NOTE: Only works if staging slots are configured.
+   # [TODO: Are deployment slots configured on these App Service instances?]
 
-Option D — Azure CLI rollback to previous package
-  az webapp deployment list --name training-bot-api --resource-group <rg>
-  # Identify previous deployment ID, then:
-  az webapp deployment source sync --name training-bot-api --resource-group <rg>
-  # [TODO: confirm deployment method supports rollback via CLI]
+4. If slot swap is not available, redeploy the last good zip artifact:
+   - Download the artifact from the last green GitHub Actions run.
+   - Re-run the manual deployment steps above with that artifact.
+
+5. After rollback, verify health checks (Section 2) and run a smoke test.
 ```
 
 ---
 
 ## 5. Monitoring & Alerting
 
-### 5.1 Key Metrics to Watch
+### Key Metrics to Watch
 
-| Metric | Where to Find It | Alert Threshold |
+| Metric | Where | Alert Threshold |
 |---|---|---|
-| HTTP 5xx error rate | Azure App Service → Metrics → Http5xx | > 1% over 5 min |
-| HTTP response time (p95) | Azure App Service → Metrics → AverageResponseTime | > 10 s |
-| Memory usage | Azure App Service → Metrics → MemoryWorkingSet | > 80% of plan limit |
-| CPU usage | Azure App Service → Metrics → CpuPercentage | > 85% sustained for 5 min |
-| LLM API latency | App logs — search for `call_claude` or `ChatOpenAI` response times | > 30 s per request |
-| Vector store chunk count | Startup log: `Vector store loaded (N products)` | `N = 0` → alert |
-| GitHub Actions workflow failures | GitHub → Actions | Any red run on `main` |
+| App Service CPU % | Azure Monitor → `training-bot-api` → Metrics | > 80% sustained for 5 min |
+| App Service Memory % | Azure Monitor → `training-bot-api` → Metrics | > 85% |
+| HTTP 5xx error rate | Azure Monitor → App Service → HTTP Server Errors | > 1% of requests |
+| HTTP Response time (P95) | Azure Monitor → App Service → Average Response Time | > 10 s |
+| LLM API latency | Application logs (streamed tokens) | First token > 5 s |
+| Vector store chunk count | Startup log on each restart | Drop vs. expected baseline |
+| GitHub Actions workflow status | GitHub → Actions | Any red run on `main` |
 
-### 5.2 Logs to Watch
-
-| Log Source | What to Look For |
-|---|---|
-| Azure App Service → Log Stream | `ERROR`, `WARNING`, `Vector store loaded`, `No vector store found`, LLM connection errors |
-| Azure App Service → Kudu (`/api/logs/docker`) | Startup crashes, missing env vars (`KeyError`), port binding failures |
-| GitHub Actions logs | Failed steps in `test`, `deploy-api`, `deploy-frontend` jobs |
-| `data/sessions.json` | Unexpected empty file or parse errors (session corruption) |
-
-### 5.3 Recommended Alerts (Azure Monitor)
+### Critical Log Lines to Monitor
 
 ```
-1. Create an Alert Rule on training-bot-api:
-   Signal: Http5xx > 5 in 5 minutes
-   Action: Email [TODO: ops team email]
+# Healthy startup
+INFO: Vector store loaded (N products)
+INFO: Application startup complete
 
-2. Create an Alert Rule on training-bot-api:
-   Signal: AverageResponseTime > 15000 ms
-   Action: Email [TODO: ops team email]
+# Warning — no vector store (requires ingest)
+WARNING: No vector store found — run POST /ingest first.
 
-3. GitHub Actions: enable "Workflow failure" notifications
-   Settings → Notifications → Actions → "Failed workflows only"
+# LLM errors
+ERROR: ... (OpenAI / OpenRouter error responses)
+
+# Session persistence
+# Absence of write errors to data/sessions.json
+
+# Ingest completion
+INFO: [ingest] index saved (N chunks)
 ```
 
-[TODO: Is Application Insights enabled on the Azure App Service? If so, add the connection string as `APPLICATIONINSIGHTS_CONNECTION_STRING` env var and link here.]
+### Log Access
+
+```bash
+# Azure App Service live log stream
+az webapp log tail \
+  --resource-group <rg-name> \
+  --name training-bot-api
+
+# Download logs
+az webapp log download \
+  --resource-group <rg-name> \
+  --name training-bot-api \
+  --log-file api-logs.zip
+```
+
+### Alerting
+
+[TODO: Are Azure Monitor alert rules configured? If not, create alerts for HTTP 5xx rate and CPU/memory thresholds.]  
+[TODO: Is Application Insights enabled on either App Service?]  
+[TODO: Are GitHub Actions failure notifications sent to a team channel (Slack / Teams)?]
 
 ---
 
 ## 6. Escalation Path
 
-```
-Level 1 — On-call Engineer
-  Contact: [TODO: name, email, Slack/Teams handle]
-  Handles: Health check failures, restart, re-ingest, env var issues
-  Response SLA: [TODO]
+| Level | Role | Contact | When to Escalate |
+|---|---|---|---|
+| L1 | On-call Engineer | [TODO: name / PagerDuty / Teams handle] | Service down, health checks failing |
+| L2 | Backend / ML Engineer | [TODO: name / contact] | RAG pipeline issues, agent behaviour, LLM errors |
+| L3 | Tech Lead | [TODO: name / contact] | Architecture decisions, data loss, security incidents |
+| L4 | Azure Platform Team | [TODO: team email / ticket queue] | Azure App Service outages, networking, billing |
+| External | OpenRouter / LLM Provider Support | [TODO: OpenRouter support URL] | LLM API outages, rate limiting, billing |
+| External | Sun Life / Content Owner | [TODO: contact] | Insurance product data accuracy issues |
 
-Level 2 — Backend / ML Engineer
-  Contact: [TODO: name, email]
-  Handles: RAG/vector store issues, LangGraph agent errors, LLM integration
-  Response SLA: [TODO]
-
-Level 3 — DevOps / Platform Engineer
-  Contact: [TODO: name, email]
-  Handles: Azure infrastructure, networking, CI/CD pipeline failures
-  Response SLA: [TODO]
-
-Level 4 — Kylo Deng (Project Owner)
-  Email: kylo.deng@capco.com
-  Handles: Business escalation, vendor contacts (OpenRouter, Anthropic, Azure)
-  Response SLA: [TODO]
-
-External Vendors:
-  OpenRouter support: https://openrouter.ai/docs
-  Anthropic support:  https://support.anthropic.com
-  Azure support:      https://portal.azure.com/#blade/Microsoft_Azure_Support
-```
+> **Security / data incident:** Notify [TODO: Security team contact] immediately if any PII or policy data is exposed.
 
 ---
 
 ## 7. Useful Commands
 
-### 7.1 Local Development
+### Local Development
 
 ```bash
-# Clone and set up
+# Clone and set up environment
 git clone https://github.com/kylodeng/Insurance-Training-Bot-main.git
 cd Insurance-Training-Bot-main
-
-# Install dependencies (requires uv)
 uv sync
 
 # Copy and populate environment variables
-cp .env.example .env   # [TODO: confirm .env.example exists]
-# Edit .env — required vars:
-#   API_KEY            = your OpenRouter or Anthropic API key
-#   OPENAI_URL_BASE    = https://openrouter.ai/api/v1
-#   OPENAI_MODEL       = openai/gpt-oss-20b:free   (or preferred model)
-#   SHOW_TOOL_CALLS    = true
+cp .env.example .env   # [TODO: Does .env.example exist? If not, create one.]
+# Edit .env: set API_KEY, OPENAI_URL_BASE, OPENAI_MODEL
 
-# Start the FastAPI backend
-uv run uvicorn api.main:app --reload --port 8000
+# Run the FastAPI server locally
+uv run uvicorn api.main:app --reload --host 0.0.0.0 --port 8000
 
-# Run tests
+# Run with SHOW_TOOL_CALLS enabled
+SHOW_TOOL_CALLS=true uv run uvicorn api.main:app --reload
+```
+
+### Testing
+
+```bash
+# Run all tests
 uv run pytest tests/ -v
 
+# Run with coverage report
+uv run pytest tests/ -v --cov=api --cov=core --cov-report=term-missing
+
 # Run a single test file
-uv run pytest tests/<file>.py -v
+uv run pytest tests/test_<module>.py -v
 ```
 
-### 7.2 Ingestion
+### Ingestion
 
 ```bash
-# Ingest PDFs via API endpoint (server must be running)
-curl -X POST http://localhost:8000/ingest
-
-# Ingest PDFs directly via CLI (from repo root)
+# Full ingest with verbose output
 uv run python core/ingest.py --pdf-dir data/Insurance-product-info --verbose
 
-# Check how many products are in the vector store
-curl http://localhost:8000/sessions   # indirectly confirms store is up
+# Ingest via API endpoint
+curl -X POST http://localhost:8000/ingest
+
+# Check vector store product list
+curl http://localhost:8000/products 2>/dev/null | python -m json.tool
 ```
 
-### 7.3 Session Management
+### Session Management
 
 ```bash
-# List all sessions
-curl http://localhost:8000/sessions
+# List active sessions
+curl http://localhost:8000/sessions | python -m json.tool
 
-# Delete a session by ID
+# Delete a session
 curl -X DELETE http://localhost:8000/sessions/<session-id>
 
 # Inspect sessions file directly
-cat data/sessions.json | python -m json.tool | head -100
+cat data/sessions.json | python -m json.tool
 ```
 
-### 7.4 Azure App Service Operations
+### Azure App Service
 
 ```bash
-# View live logs
+# Check deployment status
+az webapp show \
+  --resource-group <rg-name> \
+  --name training-bot-api \
+  --query "state" -o tsv
+
+# Stream live logs
 az webapp log tail \
-  --name training-bot-api \
-  --resource-group <resource-group-name>
+  --resource-group <rg-name> \
+  --name training-bot-api
 
-# Restart the API app
+# Restart API service
 az webapp restart \
-  --name training-bot-api \
-  --resource-group <resource-group-name>
+  --resource-group <rg-name> \
+  --name training-bot-api
 
-# Restart the frontend app
+# Restart frontend service
 az webapp restart \
-  --name training-bot-frontend \
-  --resource-group <resource-group-name>
+  --resource-group <rg-name> \
+  --name training-bot-frontend
 
-# List current app settings (env vars)
+# View Application Settings (env vars)
 az webapp config appsettings list \
+  --resource-group <rg-name> \
   --name training-bot-api \
-  --resource-group <resource-group-name>
+  --output table
 
-# Set / update an env var (e.g. rotate API key)
+# Set an environment variable
 az webapp config appsettings set \
+  --resource-group <rg-name> \
   --name training-bot-api \
-  --resource-group <resource-group-name> \
   --settings API_KEY="<new-key>"
-
-# Download deployment logs
-az webapp log download \
-  --name training-bot-api \
-  --resource-group <resource-group-name> \
-  --log-file api-logs.zip
 ```
 
-### 7.5 GitHub Actions Secrets (required)
+### GitHub Actions — Trigger Manually
 
 ```bash
-# Set via GitHub CLI (gh)
-gh secret set API_KEY              --repo kylodeng/Insurance-Training-Bot-main
-gh secret set ANTHROPIC_API_KEY    --repo kylodeng/Insurance-Training
+# Trigger tech docs generation (Tool 2)
+gh workflow run tool2_tech_docs.yml
+
+# Trigger code review on a specific PR
+gh workflow run tool1_code_review.yml \
+  -f review_mode=pr \
+  -f pr_number=42
+
+# Trigger UAT pack generation
+gh workflow run tool5_uat.yml \
+  -f uat_mode=generate \
+  -f release_version=1.
