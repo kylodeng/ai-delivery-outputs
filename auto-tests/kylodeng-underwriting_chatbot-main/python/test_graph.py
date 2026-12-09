@@ -2,319 +2,336 @@
 Tests for backend/agent/graph.py
 
 What is tested:
-  - build_agent(): happy path with valid model/temperature/mode combinations,
-    edge cases for temperature boundaries, unsupported mode values,
-    correct tool list construction, correct model instantiation,
-    correct system prompt passing, correct checkpointer wiring.
+- build_agent(): happy path with valid model/temperature/mode combinations,
+  edge cases (boundary temperatures, unknown mode strings, empty strings),
+  error conditions (LLMS raises, create_agent raises, tool construction raises).
 
 Mocks used:
-  - langchain.agents.create_agent          (patched at graph module level)
-  - modules.tools.get_customer_profile     (patched at graph module level)
-  - modules.tools.customer_lookalike       (patched at graph module level)
-  - modules.assessment._run_underwriting_assessment (patched at graph module level)
-  - modules.LLMS.LLMS                      (patched at graph module level)
-  - redis.asyncio.Redis                    (patched at graph module level)
-  - langgraph.checkpoint.redis.aio.AsyncRedisSaver (patched at graph module level)
+- backend.agent.graph.LLMS                        (prevents real LLM calls)
+- backend.agent.graph.create_agent                (prevents real LangChain agent creation)
+- backend.agent.graph.get_customer_profile        (tool stub)
+- backend.agent.graph.customer_lookalike          (tool stub)
+- backend.agent.graph._run_underwriting_assessment (prevents real assessment calls)
+- backend.agent.graph.AsyncRedisSaver             (prevents real Redis connection)
+- backend.agent.graph.Redis                       (prevents real Redis connection)
+- os.environ                                      (controls REDIS_HOST)
 
 TODOs:
-  - TODO: Integration test for full agent invocation requires a running Redis instance
-          and real LLM credentials — stub provided below.
-  - TODO: Verify checkpointer is correctly serialising / deserialising state across
-          calls (needs AsyncRedisSaver internals or a real Redis container).
-  - TODO: Confirm behaviour when REDIS_HOST env-var points to an unreachable host
-          (needs network-level mocking or a dedicated integration harness).
+- TODO: Integration test for _checkpointer wiring once Redis is migrated to Azure Cache
+- TODO: Test that the agent correctly handles multi-turn conversation state via checkpointer
+- TODO: Test SYSTEM_PROMPT injection once prompt content is accessible in tests
 """
 
-import importlib
 import os
+import importlib
 import sys
 import types
-from unittest.mock import AsyncMock, MagicMock, patch, call
-
 import pytest
+from unittest.mock import MagicMock, patch, call, AsyncMock
 
 
 # ---------------------------------------------------------------------------
-# Helpers – build lightweight fake modules so the import of graph.py never
-# reaches any real network / heavy dependency.
+# Helpers to reload the module under test so module-level side-effects
+# (Redis(), AsyncRedisSaver()) are exercised with our mocks in place.
 # ---------------------------------------------------------------------------
 
-def _make_fake_modules():
+MODULE_PATH = "backend.agent.graph"
+
+
+def _reload_graph_module(extra_env=None):
     """
-    Install lightweight stubs for every external dependency that graph.py
-    imports, so that `import backend.agent.graph` works in a pure-unit
-    environment with no real services.
+    Re-import backend.agent.graph with mocked heavy dependencies so that the
+    module-level Redis / AsyncRedisSaver instantiation uses our stubs.
+    Returns (module, mock_dict).
+    """
+    env = {"REDIS_HOST": "localhost"}
+    if extra_env:
+        env.update(extra_env)
+
+    # Remove cached module so reimport runs module-level code again
+    for key in list(sys.modules.keys()):
+        if "backend.agent.graph" in key:
+            del sys.modules[key]
+
+    mock_redis_instance = MagicMock()
+    mock_redis_cls = MagicMock(return_value=mock_redis_instance)
+
+    mock_saver_instance = MagicMock()
+    mock_saver_cls = MagicMock(return_value=mock_saver_instance)
+
+    mock_create_agent = MagicMock(return_value=MagicMock(name="agent"))
+    mock_llms_instance = MagicMock()
+    mock_llms_cls = MagicMock(return_value=mock_llms_instance)
+
+    mock_get_customer_profile = MagicMock(name="get_customer_profile")
+    mock_customer_lookalike = MagicMock(name="customer_lookalike")
+    mock_run_assessment = MagicMock(name="_run_underwriting_assessment")
+    mock_system_prompt = "MOCK_SYSTEM_PROMPT"
+
+    patches = {
+        "redis.asyncio.Redis": mock_redis_cls,
+        "langgraph.checkpoint.redis.aio.AsyncRedisSaver": mock_saver_cls,
+        "langchain.agents.create_agent": mock_create_agent,
+        "modules.tools.get_customer_profile": mock_get_customer_profile,
+        "modules.tools.customer_lookalike": mock_customer_lookalike,
+        "modules.assessment._run_underwriting_assessment": mock_run_assessment,
+        "modules.LLMS.LLMS": mock_llms_cls,
+    }
+
+    with patch.dict(os.environ, env, clear=False):
+        with patch("redis.asyncio.Redis", mock_redis_cls), \
+             patch("langgraph.checkpoint.redis.aio.AsyncRedisSaver", mock_saver_cls), \
+             patch("langchain.agents.create_agent", mock_create_agent), \
+             patch("modules.tools.get_customer_profile", mock_get_customer_profile), \
+             patch("modules.tools.customer_lookalike", mock_customer_lookalike), \
+             patch("modules.assessment._run_underwriting_assessment", mock_run_assessment), \
+             patch("modules.LLMS.LLMS", mock_llms_cls):
+
+            # Provide lightweight stub modules so the import chain resolves
+            _ensure_stub_modules()
+
+            graph_mod = importlib.import_module(MODULE_PATH)
+
+    mocks = {
+        "redis_cls": mock_redis_cls,
+        "redis_instance": mock_redis_instance,
+        "saver_cls": mock_saver_cls,
+        "saver_instance": mock_saver_instance,
+        "create_agent": mock_create_agent,
+        "llms_cls": mock_llms_cls,
+        "llms_instance": mock_llms_instance,
+        "get_customer_profile": mock_get_customer_profile,
+        "customer_lookalike": mock_customer_lookalike,
+        "run_assessment": mock_run_assessment,
+    }
+    return graph_mod, mocks
+
+
+def _ensure_stub_modules():
+    """
+    Insert minimal stub modules into sys.modules so that the graph module's
+    relative and absolute imports succeed without real packages being installed.
     """
     # --- langchain.agents ---
-    langchain_agents = types.ModuleType("langchain.agents")
-    langchain_agents.create_agent = MagicMock(return_value=MagicMock(name="agent_instance"))
-    sys.modules.setdefault("langchain", types.ModuleType("langchain"))
-    sys.modules["langchain.agents"] = langchain_agents
+    _stub_if_missing("langchain")
+    _stub_if_missing("langchain.agents", attrs={"create_agent": MagicMock()})
 
     # --- redis.asyncio ---
-    redis_mod = types.ModuleType("redis")
-    redis_asyncio = types.ModuleType("redis.asyncio")
-    redis_asyncio.Redis = MagicMock(name="Redis")
-    sys.modules.setdefault("redis", redis_mod)
-    sys.modules["redis.asyncio"] = redis_asyncio
-    redis_mod.asyncio = redis_asyncio  # attribute access
+    _stub_if_missing("redis")
+    redis_asyncio = _stub_if_missing("redis.asyncio", attrs={"Redis": MagicMock()})
 
-    # --- langgraph.checkpoint.redis.aio ---
-    langgraph_mod = types.ModuleType("langgraph")
-    langgraph_checkpoint = types.ModuleType("langgraph.checkpoint")
-    langgraph_redis = types.ModuleType("langgraph.checkpoint.redis")
-    langgraph_aio = types.ModuleType("langgraph.checkpoint.redis.aio")
-    langgraph_aio.AsyncRedisSaver = MagicMock(name="AsyncRedisSaver")
-    sys.modules.setdefault("langgraph", langgraph_mod)
-    sys.modules["langgraph.checkpoint"] = langgraph_checkpoint
-    sys.modules["langgraph.checkpoint.redis"] = langgraph_redis
-    sys.modules["langgraph.checkpoint.redis.aio"] = langgraph_aio
+    # --- langgraph ---
+    _stub_if_missing("langgraph")
+    _stub_if_missing("langgraph.checkpoint")
+    _stub_if_missing("langgraph.checkpoint.redis")
+    _stub_if_missing("langgraph.checkpoint.redis.aio",
+                      attrs={"AsyncRedisSaver": MagicMock()})
+
+    # --- modules.* ---
+    _stub_if_missing("modules")
+    _stub_if_missing("modules.tools",
+                      attrs={"get_customer_profile": MagicMock(),
+                             "customer_lookalike": MagicMock()})
+    _stub_if_missing("modules.assessment",
+                      attrs={"_run_underwriting_assessment": MagicMock()})
+    _stub_if_missing("modules.LLMS", attrs={"LLMS": MagicMock()})
 
     # --- backend.agent.prompts ---
-    agent_prompts = types.ModuleType("backend.agent.prompts")
-    agent_prompts.SYSTEM_PROMPT = "FAKE_SYSTEM_PROMPT"
-    sys.modules["backend.agent.prompts"] = agent_prompts
-    # also cover relative import path used inside graph.py (.prompts)
-    sys.modules.setdefault("agent", types.ModuleType("agent"))
-    sys.modules["agent.prompts"] = agent_prompts
-
-    # --- modules.tools ---
-    modules_mod = types.ModuleType("modules")
-    modules_tools = types.ModuleType("modules.tools")
-    modules_tools.get_customer_profile = MagicMock(name="get_customer_profile")
-    modules_tools.customer_lookalike = MagicMock(name="customer_lookalike")
-    sys.modules.setdefault("modules", modules_mod)
-    sys.modules["modules.tools"] = modules_tools
-
-    # --- modules.assessment ---
-    modules_assessment = types.ModuleType("modules.assessment")
-    fake_assessment_tool = MagicMock(name="assessment_tool_instance")
-    modules_assessment._run_underwriting_assessment = MagicMock(
-        return_value=fake_assessment_tool
-    )
-    sys.modules["modules.assessment"] = modules_assessment
-
-    # --- modules.LLMS ---
-    modules_llms = types.ModuleType("modules.LLMS")
-    fake_llms_instance = MagicMock(name="llms_instance")
-    fake_llms_instance.get_model.return_value = MagicMock(name="model_instance")
-    modules_llms.LLMS = MagicMock(name="LLMS", return_value=fake_llms_instance)
-    sys.modules["modules.LLMS"] = modules_llms
+    _stub_if_missing("backend")
+    _stub_if_missing("backend.agent")
+    _stub_if_missing("backend.agent.prompts",
+                      attrs={"SYSTEM_PROMPT": "MOCK_SYSTEM_PROMPT"})
 
 
-_make_fake_modules()
-
-# Now we can safely import the module under test.
-# Because graph.py uses relative imports we patch `__package__` via importlib.
-# The simplest approach: add the backend directory to sys.path and import directly.
-_BACKEND_DIR = os.path.join(os.path.dirname(__file__), "..", "backend")
-if _BACKEND_DIR not in sys.path:
-    sys.path.insert(0, _BACKEND_DIR)
-
-# Patch the relative-import stubs before loading
-sys.modules.setdefault("agent", types.ModuleType("agent"))
-sys.modules["agent.prompts"] = sys.modules["backend.agent.prompts"]
-
-# Import the module under test
-import agent.graph as graph_module  # noqa: E402  (must come after sys.path setup)
+def _stub_if_missing(name, attrs=None):
+    if name not in sys.modules:
+        mod = types.ModuleType(name)
+        if attrs:
+            for k, v in attrs.items():
+                setattr(mod, k, v)
+        sys.modules[name] = mod
+    return sys.modules[name]
 
 
 # ---------------------------------------------------------------------------
-# Re-usable fixtures
+# Fixtures
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def reset_mocks():
-    """Reset all shared mocks before every test to avoid cross-test pollution."""
-    sys.modules["langchain.agents"].create_agent.reset_mock()
-    sys.modules["modules.LLMS"].LLMS.reset_mock()
-    sys.modules["modules.assessment"]._run_underwriting_assessment.reset_mock()
-    # Restore default return values
-    fake_llms_instance = MagicMock(name="llms_instance")
-    fake_llms_instance.get_model.return_value = MagicMock(name="model_instance")
-    sys.modules["modules.LLMS"].LLMS.return_value = fake_llms_instance
-
-    fake_agent = MagicMock(name="agent_instance")
-    sys.modules["langchain.agents"].create_agent.return_value = fake_agent
-
-    fake_assessment_tool = MagicMock(name="assessment_tool_instance")
-    sys.modules["modules.assessment"]._run_underwriting_assessment.return_value = (
-        fake_assessment_tool
-    )
+def _stub_all_imports():
+    """Ensure stub modules exist before every test."""
+    _ensure_stub_modules()
     yield
 
 
 @pytest.fixture()
-def create_agent_mock():
-    return sys.modules["langchain.agents"].create_agent
+def graph_module_and_mocks():
+    """Return freshly imported graph module with all dependencies mocked."""
+    # Remove old cached version
+    for key in list(sys.modules.keys()):
+        if "backend.agent.graph" in key:
+            del sys.modules[key]
 
+    mock_redis_instance = MagicMock(name="redis_instance")
+    mock_redis_cls = MagicMock(return_value=mock_redis_instance, name="Redis")
 
-@pytest.fixture()
-def llms_mock():
-    return sys.modules["modules.LLMS"].LLMS
+    mock_saver_instance = MagicMock(name="saver_instance")
+    mock_saver_cls = MagicMock(return_value=mock_saver_instance, name="AsyncRedisSaver")
 
+    mock_agent = MagicMock(name="agent_instance")
+    mock_create_agent = MagicMock(return_value=mock_agent, name="create_agent")
 
-@pytest.fixture()
-def run_assessment_mock():
-    return sys.modules["modules.assessment"]._run_underwriting_assessment
+    mock_model = MagicMock(name="model_instance")
+    mock_llms_instance = MagicMock(name="llms_instance")
+    mock_llms_instance.get_model.return_value = mock_model
+    mock_llms_cls = MagicMock(return_value=mock_llms_instance, name="LLMS")
+
+    mock_tool_assessment_result = MagicMock(name="assessment_tool")
+    mock_run_assessment = MagicMock(return_value=mock_tool_assessment_result,
+                                    name="_run_underwriting_assessment")
+
+    mock_get_profile = MagicMock(name="get_customer_profile")
+    mock_lookalike = MagicMock(name="customer_lookalike")
+
+    # Patch the stub modules' attributes before importing graph
+    sys.modules["langchain.agents"].create_agent = mock_create_agent
+    sys.modules["redis.asyncio"].Redis = mock_redis_cls
+    sys.modules["langgraph.checkpoint.redis.aio"].AsyncRedisSaver = mock_saver_cls
+    sys.modules["modules.LLMS"].LLMS = mock_llms_cls
+    sys.modules["modules.tools"].get_customer_profile = mock_get_profile
+    sys.modules["modules.tools"].customer_lookalike = mock_lookalike
+    sys.modules["modules.assessment"]._run_underwriting_assessment = mock_run_assessment
+    sys.modules["backend.agent.prompts"].SYSTEM_PROMPT = "MOCK_SYSTEM_PROMPT"
+
+    with patch.dict(os.environ, {"REDIS_HOST": "testhost"}, clear=False):
+        graph = importlib.import_module(MODULE_PATH)
+
+    mocks = {
+        "redis_cls": mock_redis_cls,
+        "redis_instance": mock_redis_instance,
+        "saver_cls": mock_saver_cls,
+        "saver_instance": mock_saver_instance,
+        "create_agent": mock_create_agent,
+        "agent": mock_agent,
+        "llms_cls": mock_llms_cls,
+        "llms_instance": mock_llms_instance,
+        "model": mock_model,
+        "run_assessment": mock_run_assessment,
+        "assessment_tool": mock_tool_assessment_result,
+        "get_customer_profile": mock_get_profile,
+        "customer_lookalike": mock_lookalike,
+    }
+    return graph, mocks
 
 
 # ---------------------------------------------------------------------------
-# Tests for build_agent()
+# Module-level initialisation tests
 # ---------------------------------------------------------------------------
 
+class TestModuleLevelInitialisation:
+    """Tests that verify Redis and AsyncRedisSaver are created on import."""
+
+    def test_redis_client_created_on_import(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        mocks["redis_cls"].assert_called_once()
+
+    def test_redis_host_uses_env_variable(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        call_kwargs = mocks["redis_cls"].call_args
+        # host should be "testhost" as set in fixture env
+        host_arg = (
+            call_kwargs.kwargs.get("host")
+            if call_kwargs.kwargs
+            else call_kwargs[1].get("host") or call_kwargs[0][0]
+        )
+        assert host_arg == "testhost"
+
+    def test_redis_port_is_6379(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        call_kwargs = mocks["redis_cls"].call_args
+        port_arg = (
+            call_kwargs.kwargs.get("port")
+            if call_kwargs.kwargs
+            else call_kwargs[1].get("port")
+        )
+        assert port_arg == 6379
+
+    def test_redis_decode_responses_false(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        call_kwargs = mocks["redis_cls"].call_args
+        decode = (
+            call_kwargs.kwargs.get("decode_responses")
+            if call_kwargs.kwargs
+            else call_kwargs[1].get("decode_responses")
+        )
+        assert decode is False
+
+    def test_async_redis_saver_created_with_redis_client(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        mocks["saver_cls"].assert_called_once()
+        call_kwargs = mocks["saver_cls"].call_args
+        redis_client_arg = (
+            call_kwargs.kwargs.get("redis_client")
+            if call_kwargs.kwargs
+            else call_kwargs[1].get("redis_client")
+        )
+        assert redis_client_arg is mocks["redis_instance"]
+
+    def test_checkpointer_is_saver_instance(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        assert graph._checkpointer is mocks["saver_instance"]
+
+    def test_redis_host_defaults_to_localhost_when_env_missing(self):
+        """REDIS_HOST not in env → host should default to 'localhost'."""
+        for key in list(sys.modules.keys()):
+            if "backend.agent.graph" in key:
+                del sys.modules[key]
+
+        mock_redis_cls = MagicMock(return_value=MagicMock())
+        mock_saver_cls = MagicMock(return_value=MagicMock())
+
+        sys.modules["langchain.agents"].create_agent = MagicMock()
+        sys.modules["redis.asyncio"].Redis = mock_redis_cls
+        sys.modules["langgraph.checkpoint.redis.aio"].AsyncRedisSaver = mock_saver_cls
+
+        env = {k: v for k, v in os.environ.items() if k != "REDIS_HOST"}
+        with patch.dict(os.environ, env, clear=True):
+            importlib.import_module(MODULE_PATH)
+
+        call_kwargs = mock_redis_cls.call_args
+        host_arg = (
+            call_kwargs.kwargs.get("host")
+            if call_kwargs.kwargs
+            else call_kwargs[1].get("host") or call_kwargs[0][0]
+        )
+        assert host_arg == "localhost"
+
+
+# ---------------------------------------------------------------------------
+# build_agent() — happy path
+# ---------------------------------------------------------------------------
 
 class TestBuildAgentHappyPath:
-    """Happy-path scenarios for build_agent()."""
 
-    def test_returns_agent_instance(self, create_agent_mock):
-        """build_agent should return whatever create_agent returns."""
-        result = graph_module.build_agent("gpt-4o", 0.5)
-        assert result is create_agent_mock.return_value
+    def test_returns_agent_instance(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        result = graph.build_agent("gpt-4o", 0.7)
+        assert result is mocks["agent"]
 
-    def test_create_agent_called_once(self, create_agent_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        create_agent_mock.assert_called_once()
+    def test_llms_instantiated_with_correct_temperature(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        graph.build_agent("gpt-4o", 0.5)
+        mocks["llms_cls"].assert_called_once_with(temperature=0.5, streaming=True)
 
-    def test_system_prompt_forwarded(self, create_agent_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert kwargs["system_prompt"] == "FAKE_SYSTEM_PROMPT"
+    def test_llms_streaming_always_true(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        graph.build_agent("claude-3", 0.0)
+        _, kwargs = mocks["llms_cls"].call_args
+        assert kwargs["streaming"] is True
 
-    def test_checkpointer_forwarded(self, create_agent_mock):
-        """The module-level _checkpointer should be passed to create_agent."""
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert kwargs["checkpointer"] is graph_module._checkpointer
+    def test_get_model_called_with_model_name(self, graph_module_and_mocks):
+        graph, mocks = graph_module_and_mocks
+        graph.build_agent("gpt-4o", 0.7)
+        mocks["llms_instance"].get_model.assert_called_once_with("gpt-4o")
 
-    def test_model_passed_to_create_agent(self, create_agent_mock, llms_mock):
-        expected_model = llms_mock.return_value.get_model.return_value
-        graph_module.build_agent("gpt-4o", 0.7)
-        _, kwargs = create_agent_mock.call_args
-        assert kwargs["model"] is expected_model
-
-    def test_tools_list_has_three_items(self, create_agent_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert len(kwargs["tools"]) == 3
-
-    def test_tools_contains_get_customer_profile(self, create_agent_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert sys.modules["modules.tools"].get_customer_profile in kwargs["tools"]
-
-    def test_tools_contains_customer_lookalike(self, create_agent_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert sys.modules["modules.tools"].customer_lookalike in kwargs["tools"]
-
-    def test_tools_contains_assessment_result(self, create_agent_mock, run_assessment_mock):
-        expected_tool = run_assessment_mock.return_value
-        graph_module.build_agent("gpt-4o", 0.5)
-        _, kwargs = create_agent_mock.call_args
-        assert expected_tool in kwargs["tools"]
-
-
-class TestBuildAgentModelInstantiation:
-    """Verify LLMS is instantiated with the right parameters."""
-
-    @pytest.mark.parametrize("model_name,temperature", [
-        ("gpt-4o", 0.0),
-        ("gpt-4o", 1.0),
-        ("claude-3-5-sonnet", 0.5),
-        ("gemini-pro", 0.3),
-    ])
-    def test_llms_instantiated_with_correct_params(self, llms_mock, model_name, temperature):
-        graph_module.build_agent(model_name, temperature)
-        llms_mock.assert_called_once_with(temperature=temperature, streaming=True)
-
-    @pytest.mark.parametrize("model_name,temperature", [
-        ("gpt-4o", 0.0),
-        ("gpt-4o", 1.0),
-        ("claude-3-5-sonnet", 0.5),
-    ])
-    def test_get_model_called_with_model_name(self, llms_mock, model_name, temperature):
-        graph_module.build_agent(model_name, temperature)
-        llms_mock.return_value.get_model.assert_called_once_with(model_name)
-
-    def test_streaming_always_true(self, llms_mock):
-        graph_module.build_agent("any-model", 0.5)
-        _, kwargs = llms_mock.call_args
-        assert kwargs.get("streaming") is True
-
-
-class TestBuildAgentModeParameter:
-    """Tests for the 'mode' parameter affecting _run_underwriting_assessment."""
-
-    def test_default_mode_is_fast(self, run_assessment_mock):
-        graph_module.build_agent("gpt-4o", 0.5)
-        run_assessment_mock.assert_called_once_with("fast")
-
-    def test_explicit_fast_mode(self, run_assessment_mock):
-        graph_module.build_agent("gpt-4o", 0.5, mode="fast")
-        run_assessment_mock.assert_called_once_with("fast")
-
-    def test_deep_mode_forwarded(self, run_assessment_mock):
-        graph_module.build_agent("gpt-4o", 0.5, mode="deep")
-        run_assessment_mock.assert_called_once_with("deep")
-
-    @pytest.mark.parametrize("mode", ["fast", "deep"])
-    def test_valid_modes_do_not_raise(self, mode):
-        """build_agent should not raise for recognised mode values."""
-        try:
-            graph_module.build_agent("gpt-4o", 0.5, mode=mode)
-        except Exception as exc:  # pragma: no cover
-            pytest.fail(f"build_agent raised unexpectedly for mode={mode!r}: {exc}")
-
-    def test_unknown_mode_passed_through(self, run_assessment_mock):
-        """
-        graph.py itself does not validate the mode string; it forwards it.
-        This test ensures the forwarding contract is maintained even for
-        unexpected mode strings — validation is the responsibility of
-        _run_underwriting_assessment.
-        """
-        graph_module.build_agent("gpt-4o", 0.5, mode="turbo")
-        run_assessment_mock.assert_called_once_with("turbo")
-
-
-class TestBuildAgentTemperatureBoundaries:
-    """Boundary value tests for the temperature parameter."""
-
-    @pytest.mark.parametrize("temperature", [0.0, 0.0001, 0.5, 0.9999, 1.0])
-    def test_valid_temperature_range(self, temperature, create_agent_mock):
-        result = graph_module.build_agent("gpt-4o", temperature)
-        assert result is create_agent_mock.return_value
-
-    def test_temperature_zero(self, llms_mock):
-        graph_module.build_agent("gpt-4o", 0.0)
-        llms_mock.assert_called_once_with(temperature=0.0, streaming=True)
-
-    def test_temperature_one(self, llms_mock):
-        graph_module.build_agent("gpt-4o", 1.0)
-        llms_mock.assert_called_once_with(temperature=1.0, streaming=True)
-
-    def test_negative_temperature_forwarded(self, llms_mock):
-        """
-        build_agent does not validate temperature; it forwards it to LLMS.
-        Negative values should be forwarded unchanged (LLMS is responsible
-        for validation).
-        """
-        graph_module.build_agent("gpt-4o", -0.1)
-        llms_mock.assert_called_once_with(temperature=-0.1, streaming=True)
-
-    def test_temperature_above_one_forwarded(self, llms_mock):
-        graph_module.build_agent("gpt-4o", 2.0)
-        llms_mock.assert_called_once_with(temperature=2.0, streaming=True)
-
-
-class TestBuildAgentErrorConditions:
-    """Error-condition and negative test cases."""
-
-    def test_llms_raises_propagates(self, llms_mock):
-        llms_mock.side_effect = ValueError("unsupported model")
-        with pytest.raises(ValueError, match="unsupported model"):
-            graph_module.build_agent("bad-model", 0.5)
-
-    def test_get_model_raises_propagates(self, llms_mock):
-        llms_mock.return_value.get_model.side_effect = RuntimeError("model not found")
-        with pytest.raises
+    def test_create_agent_called_with_model(self, graph_module_and_mocks):
