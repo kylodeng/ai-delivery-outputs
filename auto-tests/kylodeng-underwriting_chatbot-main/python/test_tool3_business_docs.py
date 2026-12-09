@@ -1,320 +1,327 @@
 """
-Tests for tool3_business_docs.py
+Test suite for tool3_business_docs.py
 
 What is tested:
-  - generate_biz_doc(): happy path with delimiter, missing delimiter fallback,
-    Claude returning empty string, file truncation behaviour.
-  - build_full_output(): correct markdown structure, metadata injection,
-    OUTPUT_REPO_OWNER/OUTPUT_REPO substitution, gap-only doc structure,
-    empty gaps edge case.
-  - __main__ block: environment variable wiring, success path, exception/failure path.
+- generate_biz_doc(): happy path, missing delimiter, empty files, Claude error
+- build_full_output(): happy path, structure/content assertions, edge cases (empty gaps, long content)
+- __main__ block logic via subprocess/monkeypatch (env-driven execution)
+- Delimiter splitting logic
+- Output formatting (timestamps, slugs, placeholders)
 
 Mocks used:
-  - shared.call_claude          — avoids real Anthropic API calls
-  - shared.get_repo_files       — avoids real GitHub API calls
-  - shared.write_output_file    — avoids real GitHub commit calls
-  - shared.send_email           — avoids real SMTP/SES calls
-  - shared.email_html           — avoids HTML templating side-effects
-  - shared.write_audit_entry    — avoids real audit-log writes
-  - datetime.datetime.utcnow    — pins timestamps for deterministic assertions
+- shared.call_claude (patched to return controlled strings)
+- shared.get_repo_files (patched to return synthetic file dict)
+- shared.write_output_file (patched to return a fake URL)
+- shared.send_email (patched to no-op)
+- shared.email_html (patched to return a string)
+- shared.write_audit_entry (patched to no-op)
+- datetime.datetime.utcnow (patched to fixed timestamp)
 
 TODOs:
-  # TODO: test interaction with real OUTPUT_REPO_OWNER / OUTPUT_REPO constants once
-  #       their values are stable / injectable via environment.
-  # TODO: add integration-style test that validates the SYSTEM prompt template
-  #       renders correctly for every supported language (once format strings are
-  #       confirmed stable).
+- TODO: Integration test for actual Claude API response shape (requires API key)
+- TODO: Test __main__ subprocess execution with real env vars (requires CI environment)
+- TODO: Test write_output_file path construction for special characters in owner/repo names
 """
 
-import importlib
 import sys
 import os
 import types
 import datetime
-from unittest import mock
-from unittest.mock import MagicMock, patch, call
+import importlib
+import importlib.util
+from unittest.mock import patch, MagicMock, call
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
-# Helpers — build a fake 'shared' module so we never import the real one
+# Helpers to load the module under test with mocked shared dependencies
 # ---------------------------------------------------------------------------
 
-def _make_fake_shared():
-    """Return a minimal stub for the 'shared' module."""
-    shared = types.ModuleType("shared")
-    shared.call_claude = MagicMock(return_value="## Doc\nContent\n---GAPS---\n1. A question?")
-    shared.get_repo_files = MagicMock(return_value={
-        "backend/model_card.json": '{"model_name": "Underwriting Risk Classification"}',
-        "backend/prompts/assessment_criterias.json": '{"deep": {"finance": "You are a finance agent"}}',
-        "frontend/.chainlit/translations/ar-SA.json": '{"common": {"actions": {"cancel": "إلغاء"}}}',
-    })
-    shared.write_output_file = MagicMock(return_value="https://github.com/output-owner/output-repo/blob/main/file.md")
-    shared.send_email = MagicMock()
-    shared.email_html = MagicMock(return_value="<html>body</html>")
-    shared.write_audit_entry = MagicMock()
-    shared.OUTPUT_REPO_OWNER = "output-owner"
-    shared.OUTPUT_REPO = "output-repo"
-    return shared
+FAKE_SHARED_ATTRS = {
+    "call_claude": MagicMock(return_value=""),
+    "get_repo_files": MagicMock(return_value={}),
+    "write_output_file": MagicMock(return_value="https://github.com/output/repo/blob/main/file.md"),
+    "send_email": MagicMock(),
+    "email_html": MagicMock(return_value="<html>mock</html>"),
+    "write_audit_entry": MagicMock(),
+    "OUTPUT_REPO_OWNER": "test-owner",
+    "OUTPUT_REPO": "test-output-repo",
+}
 
 
-@pytest.fixture(autouse=True)
-def fake_shared(monkeypatch):
-    """Install a fresh fake shared module before every test."""
-    shared = _make_fake_shared()
-    monkeypatch.setitem(sys.modules, "shared", shared)
-    yield shared
+def _make_shared_module():
+    """Return a fresh fake 'shared' module each time."""
+    mod = types.ModuleType("shared")
+    for k, v in FAKE_SHARED_ATTRS.items():
+        # Give each test a fresh copy of the MagicMocks
+        if callable(v) and isinstance(v, MagicMock):
+            setattr(mod, k, MagicMock(return_value=v.return_value))
+        else:
+            setattr(mod, k, v)
+    return mod
 
 
-@pytest.fixture()
-def tool(fake_shared):
-    """Import (or re-import) the module under test with the fake shared in place."""
-    if "tool3_business_docs" in sys.modules:
-        del sys.modules["tool3_business_docs"]
+def _load_tool3(shared_mod):
+    """Load tool3_business_docs fresh with the given shared stub."""
+    # Inject the fake shared module so the import inside tool3 resolves to it
+    sys.modules["shared"] = shared_mod
 
-    # Ensure the scripts directory is on sys.path
-    scripts_dir = os.path.join(os.path.dirname(__file__), ".github", "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-
-    # Also try importing from current directory structure
-    import importlib.util
-    candidate_paths = [
+    spec = importlib.util.spec_from_file_location(
+        "tool3_business_docs",
         os.path.join(os.path.dirname(__file__), ".github", "scripts", "tool3_business_docs.py"),
-        os.path.join(os.path.dirname(__file__), "tool3_business_docs.py"),
-    ]
-    spec = None
-    for path in candidate_paths:
-        if os.path.exists(path):
-            spec = importlib.util.spec_from_file_location("tool3_business_docs", path)
-            break
-
-    if spec is None:
-        pytest.skip("tool3_business_docs.py not found on disk — run tests from repo root")
+    )
+    if spec is None or spec.loader is None:
+        # Fallback: try relative to CWD
+        script_path = os.path.join(".github", "scripts", "tool3_business_docs.py")
+        spec = importlib.util.spec_from_file_location("tool3_business_docs", script_path)
 
     module = importlib.util.module_from_spec(spec)
-    sys.modules["tool3_business_docs"] = module
+    # Prevent __main__ block from executing during import
+    module.__name__ = "tool3_business_docs"
     spec.loader.exec_module(module)
     return module
 
 
 # ---------------------------------------------------------------------------
-# Fixed datetime for deterministic tests
+# Fixtures
 # ---------------------------------------------------------------------------
 
-FIXED_NOW = datetime.datetime(2024, 6, 15, 10, 30, 0)
+FIXED_DATETIME = datetime.datetime(2024, 6, 15, 10, 30, 0)
 FIXED_DATE_STR = "2024-06-15"
 FIXED_DATETIME_STR = "2024-06-15 10:30 UTC"
 
 
-# ===========================================================================
+@pytest.fixture()
+def shared_mod():
+    mod = _make_shared_module()
+    yield mod
+    # Clean up
+    if "shared" in sys.modules:
+        del sys.modules["shared"]
+    if "tool3_business_docs" in sys.modules:
+        del sys.modules["tool3_business_docs"]
+
+
+@pytest.fixture()
+def tool3(shared_mod):
+    module = _load_tool3(shared_mod)
+    yield module
+    if "tool3_business_docs" in sys.modules:
+        del sys.modules["tool3_business_docs"]
+
+
+@pytest.fixture()
+def fixed_utcnow():
+    with patch("datetime.datetime") as mock_dt:
+        mock_dt.utcnow.return_value = FIXED_DATETIME
+        mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
+        yield mock_dt
+
+
+# ---------------------------------------------------------------------------
+# Synthetic test data
+# ---------------------------------------------------------------------------
+
+SAMPLE_DOC = """# Solution overview: UnderwritingRisk
+**Version:** 1.2.0 | **Date:** 2024-06-15 | **Status:** Draft
+
+## Executive summary
+This solution classifies underwriting risk using ML.
+
+## Business context
+**Problem statement:** Manual risk classification is slow."""
+
+SAMPLE_GAPS = """1. Who is the business sponsor for this project?
+2. What is the target go-live date?
+3. Are there any hard SLA requirements for model inference latency?"""
+
+SAMPLE_RAW_WITH_DELIMITER = f"{SAMPLE_DOC}\n---GAPS---\n{SAMPLE_GAPS}"
+SAMPLE_RAW_WITHOUT_DELIMITER = SAMPLE_DOC  # No gap delimiter
+
+SAMPLE_FILES = {
+    "backend/model_card.json": '{"model_name": "Underwriting Risk Classification", "model_type": "CatBoostClassifier"}',
+    "backend/prompts/assessment_criterias.json": '{"deep": {"finance": "You are a finance assessment agent"}}',
+    "README.md": "# Insurance Underwriting Platform\n\nThis repo contains the underwriting risk model.",
+}
+
+
+# ---------------------------------------------------------------------------
 # Tests for generate_biz_doc()
-# ===========================================================================
+# ---------------------------------------------------------------------------
 
 class TestGenerateBizDoc:
 
-    def test_happy_path_returns_doc_and_gaps(self, tool, fake_shared):
-        """Claude returns both parts separated by ---GAPS---."""
-        fake_shared.call_claude.return_value = (
-            "## Solution Overview\nSome content.\n"
-            "---GAPS---\n"
-            "1. What is the go-live date?\n2. Who are the key users?"
+    def test_happy_path_with_delimiter(self, tool3, shared_mod, fixed_utcnow):
+        """Claude returns valid response with ---GAPS--- delimiter."""
+        shared_mod.get_repo_files.return_value = SAMPLE_FILES
+        shared_mod.call_claude.return_value = SAMPLE_RAW_WITH_DELIMITER
+
+        doc, gaps = tool3.generate_biz_doc(
+            owner="acme", repo="underwriting", project_name="UnderwritingRisk",
+            version="1.2.0", run_url="https://github.com/actions/run/1"
         )
 
-        with patch("datetime.datetime") as mock_dt:
-            mock_dt.utcnow.return_value = FIXED_NOW
-            mock_dt.utcnow.return_value.strftime = FIXED_NOW.strftime
-            doc, gaps = tool.generate_biz_doc("acme", "my-repo", "My Project", "1.2.3", "https://gh/run/1")
-
-        assert "Solution Overview" in doc
-        assert "1. What is the go-live date?" in gaps
-        assert "2. Who are the key users?" in gaps
-        # Delimiter itself must NOT appear in either part
+        assert "Solution overview" in doc
+        assert "Executive summary" in doc
+        assert "Who is the business sponsor" in gaps
         assert "---GAPS---" not in doc
         assert "---GAPS---" not in gaps
 
-    def test_missing_delimiter_uses_fallback(self, tool, fake_shared):
-        """When Claude omits ---GAPS---, gaps falls back to the warning message."""
-        fake_shared.call_claude.return_value = "## Solution Overview\nContent only."
+    def test_happy_path_without_delimiter(self, tool3, shared_mod, fixed_utcnow):
+        """Claude returns response WITHOUT ---GAPS--- delimiter — fallback message used."""
+        shared_mod.get_repo_files.return_value = SAMPLE_FILES
+        shared_mod.call_claude.return_value = SAMPLE_RAW_WITHOUT_DELIMITER
 
-        doc, gaps = tool.generate_biz_doc("acme", "my-repo", "My Project", "1.0.0", "https://gh/run/1")
-
-        assert "Solution Overview" in doc
-        assert "Claude could not extract gap questions" in gaps
-
-    def test_multiple_delimiter_occurrences_splits_on_first(self, tool, fake_shared):
-        """Only the FIRST ---GAPS--- delimiter should be used for splitting."""
-        fake_shared.call_claude.return_value = (
-            "Part A\n---GAPS---\nPart B\n---GAPS---\nPart C"
+        doc, gaps = tool3.generate_biz_doc(
+            owner="acme", repo="underwriting", project_name="UnderwritingRisk",
+            version="1.2.0", run_url="https://github.com/actions/run/1"
         )
 
-        doc, gaps = tool.generate_biz_doc("acme", "repo", "P", "0.1", "url")
+        assert "Solution overview" in doc
+        assert "Claude could not extract gap questions" in gaps
 
-        assert doc == "Part A"
-        assert "Part B" in gaps
-        assert "Part C" in gaps
+    def test_get_repo_files_called_with_correct_extensions(self, tool3, shared_mod, fixed_utcnow):
+        """Verifies the correct file extensions are requested."""
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.return_value = SAMPLE_RAW_WITH_DELIMITER
 
-    def test_calls_get_repo_files_with_expected_extensions(self, tool, fake_shared):
-        """get_repo_files must be called with the documented extensions."""
-        expected_exts = [".py", ".js", ".ts", ".tf", ".bicep", ".md", ".yaml"]
-        tool.generate_biz_doc("owner", "repo", "proj", "0.1.0", "url")
+        tool3.generate_biz_doc("o", "r", "P", "0.1.0", "http://url")
 
-        args, kwargs = fake_shared.get_repo_files.call_args
-        # positional: owner, repo, extensions, max_files=20
-        assert args[0] == "owner"
-        assert args[1] == "repo"
-        for ext in expected_exts:
-            assert ext in args[2]
-        assert kwargs.get("max_files", args[3] if len(args) > 3 else None) == 20
+        call_args = shared_mod.get_repo_files.call_args
+        extensions = call_args[0][2]  # positional arg at index 2
+        assert ".py" in extensions
+        assert ".tf" in extensions
+        assert ".md" in extensions
+        assert ".yaml" in extensions
+        assert call_args[1].get("max_files", call_args[0][3] if len(call_args[0]) > 3 else None) == 20
 
-    def test_calls_call_claude_with_formatted_prompt(self, tool, fake_shared):
-        """The prompt passed to call_claude must include project name, version, and date."""
-        with patch("datetime.datetime") as mock_dt:
-            mock_dt.utcnow.return_value = FIXED_NOW
-            mock_dt.utcnow.return_value.strftime = FIXED_NOW.strftime
-            tool.generate_biz_doc("owner", "repo", "InsuranceBot", "2.0.0", "url")
+    def test_call_claude_receives_project_name_in_prompt(self, tool3, shared_mod, fixed_utcnow):
+        """Prompt passed to Claude must contain project_name and version."""
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.return_value = "doc\n---GAPS---\ngaps"
 
-        prompt_arg = fake_shared.call_claude.call_args[0][0]
-        assert "InsuranceBot" in prompt_arg
+        tool3.generate_biz_doc("o", "r", "MyProject", "2.0.0", "http://url")
+
+        prompt_arg = shared_mod.call_claude.call_args[0][0]
+        assert "MyProject" in prompt_arg
         assert "2.0.0" in prompt_arg
 
-    def test_file_content_included_in_claude_user_message(self, tool, fake_shared):
-        """File contents from get_repo_files should appear in the user message to Claude."""
-        fake_shared.get_repo_files.return_value = {
-            "backend/model_card.json": '{"model_name": "Underwriting Risk Classification"}'
+    def test_call_claude_receives_files_in_user_message(self, tool3, shared_mod, fixed_utcnow):
+        """The user message passed to Claude should contain repo file content."""
+        shared_mod.get_repo_files.return_value = {
+            "README.md": "Hello world readme content"
         }
+        shared_mod.call_claude.return_value = "doc\n---GAPS---\ngaps"
 
-        tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+        tool3.generate_biz_doc("acme", "myrepo", "P", "1.0", "http://url")
 
-        user_msg = fake_shared.call_claude.call_args[0][1]
-        assert "backend/model_card.json" in user_msg
-        assert "Underwriting Risk Classification" in user_msg
+        user_msg = shared_mod.call_claude.call_args[0][1]
+        assert "README.md" in user_msg
+        assert "Hello world readme content" in user_msg
+        assert "acme/myrepo" in user_msg
 
-    def test_file_content_truncated_to_3000_chars(self, tool, fake_shared):
-        """Files longer than 3000 chars must be truncated before sending to Claude."""
-        long_content = "x" * 5000
-        fake_shared.get_repo_files.return_value = {"big_file.py": long_content}
+    def test_empty_repo_files(self, tool3, shared_mod, fixed_utcnow):
+        """Should not crash when repo returns no files."""
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.return_value = "minimal doc\n---GAPS---\n1. Question?"
 
-        tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+        doc, gaps = tool3.generate_biz_doc("o", "r", "P", "0.1.0", "http://url")
 
-        user_msg = fake_shared.call_claude.call_args[0][1]
-        # The raw content should not appear untruncated
-        assert "x" * 3001 not in user_msg
-        assert "x" * 3000 in user_msg
+        assert doc == "minimal doc"
+        assert "1. Question?" in gaps
 
-    def test_empty_repo_files(self, tool, fake_shared):
-        """Should handle an empty repository gracefully."""
-        fake_shared.get_repo_files.return_value = {}
-        fake_shared.call_claude.return_value = "No files.\n---GAPS---\n1. Any question?"
+    def test_multiple_gaps_delimiter_splits_on_first_occurrence(self, tool3, shared_mod, fixed_utcnow):
+        """When ---GAPS--- appears multiple times, only split on the first."""
+        raw = "doc content\n---GAPS---\ngap line1\n---GAPS---\ngap line2"
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.return_value = raw
 
-        doc, gaps = tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+        doc, gaps = tool3.generate_biz_doc("o", "r", "P", "0.1.0", "http://url")
 
-        assert isinstance(doc, str)
-        assert isinstance(gaps, str)
+        assert doc.strip() == "doc content"
+        assert "gap line1" in gaps
+        assert "gap line2" in gaps
 
-    def test_whitespace_stripped_from_parts(self, tool, fake_shared):
-        """Leading/trailing whitespace should be stripped from both parts."""
-        fake_shared.call_claude.return_value = (
-            "   \n## Doc\n   \n---GAPS---\n   \n1. Question?\n   "
-        )
+    def test_claude_raises_exception_propagates(self, tool3, shared_mod):
+        """If call_claude raises, generate_biz_doc should propagate the error."""
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.side_effect = RuntimeError("Claude API timeout")
 
-        doc, gaps = tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+        with pytest.raises(RuntimeError, match="Claude API timeout"):
+            tool3.generate_biz_doc("o", "r", "P", "0.1.0", "http://url")
 
-        assert not doc.startswith(" ")
-        assert not doc.endswith(" ")
-        assert not gaps.startswith(" ")
-        assert not gaps.endswith("\n   ")
+    def test_get_repo_files_raises_exception_propagates(self, tool3, shared_mod):
+        """If get_repo_files raises, generate_biz_doc should propagate the error."""
+        shared_mod.get_repo_files.side_effect = ConnectionError("GitHub API unreachable")
 
-    def test_empty_claude_response(self, tool, fake_shared):
-        """An empty Claude response should not crash — gaps fallback applies."""
-        fake_shared.call_claude.return_value = ""
+        with pytest.raises(ConnectionError, match="GitHub API unreachable"):
+            tool3.generate_biz_doc("o", "r", "P", "0.1.0", "http://url")
 
-        doc, gaps = tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+    def test_file_content_truncated_to_3000_chars(self, tool3, shared_mod, fixed_utcnow):
+        """Files with content > 3000 chars should be truncated in the user message."""
+        long_content = "X" * 5000
+        shared_mod.get_repo_files.return_value = {"big_file.py": long_content}
+        shared_mod.call_claude.return_value = "doc\n---GAPS---\ngaps"
 
-        assert isinstance(doc, str)
-        assert "Claude could not extract gap questions" in gaps
+        tool3.generate_biz_doc("o", "r", "P", "1.0", "http://url")
 
-    def test_claude_returns_only_delimiter(self, tool, fake_shared):
-        """Edge case: Claude returns only the delimiter."""
-        fake_shared.call_claude.return_value = "---GAPS---"
+        user_msg = shared_mod.call_claude.call_args[0][1]
+        # The truncated content (3000 Xs) should appear, but not the full 5000
+        assert "X" * 3000 in user_msg
+        assert "X" * 3001 not in user_msg
 
-        doc, gaps = tool.generate_biz_doc("owner", "repo", "proj", "1.0", "url")
+    def test_date_in_prompt_uses_utcnow(self, tool3, shared_mod):
+        """The date embedded in the prompt should use UTC now."""
+        shared_mod.get_repo_files.return_value = {}
+        shared_mod.call_claude.return_value = "doc\n---GAPS---\ngaps"
 
-        assert doc == ""
-        assert gaps == ""
+        with patch("datetime.datetime") as mock_dt:
+            mock_dt.utcnow.return_value = datetime.datetime(2099, 12, 31, 0, 0, 0)
+            mock_dt.utcnow.return_value.strftime = datetime.datetime(2099, 12, 31).strftime
+            # Use real strftime via the actual datetime instance
+            fake_now = datetime.datetime(2099, 12, 31, 0, 0, 0)
+            mock_dt.utcnow.return_value = fake_now
+
+            tool3.generate_biz_doc("o", "r", "P", "1.0", "http://url")
+
+            prompt_arg = shared_mod.call_claude.call_args[0][0]
+            assert "2099-12-31" in prompt_arg
 
 
-# ===========================================================================
+# ---------------------------------------------------------------------------
 # Tests for build_full_output()
-# ===========================================================================
+# ---------------------------------------------------------------------------
 
 class TestBuildFullOutput:
 
-    def _call(self, tool, doc="## Doc\nContent", gaps="1. What is X?",
-              owner="acme", repo="my-repo", project_name="My Project", version="1.2.3"):
-        with patch("datetime.datetime") as mock_dt:
-            mock_dt.utcnow.return_value = FIXED_NOW
-            mock_dt.utcnow.return_value.strftime = FIXED_NOW.strftime
-            return tool.build_full_output(doc, gaps, owner, repo, project_name, version)
+    def test_happy_path_full_md_contains_doc_and_gaps(self, tool3, fixed_utcnow):
+        full_md, gap_only_md = tool3.build_full_output(
+            doc=SAMPLE_DOC, gaps=SAMPLE_GAPS,
+            owner="acme", repo="underwriting",
+            project_name="UnderwritingRisk", version="1.2.0"
+        )
 
-    def test_returns_tuple_of_two_strings(self, tool):
-        full_md, gap_only_md = self._call(tool)
-        assert isinstance(full_md, str)
-        assert isinstance(gap_only_md, str)
+        assert "Solution overview" in full_md
+        assert "Gap Questionnaire" in full_md
+        assert "Who is the business sponsor" in full_md
+        assert "Who is the business sponsor" in gap_only_md
 
-    def test_full_md_contains_doc_content(self, tool):
-        full_md, _ = self._call(tool, doc="## Solution Overview\nGreat stuff.")
-        assert "## Solution Overview" in full_md
-        assert "Great stuff." in full_md
+    def test_full_md_contains_source_attribution(self, tool3, fixed_utcnow):
+        full_md, _ = tool3.build_full_output(
+            doc=SAMPLE_DOC, gaps=SAMPLE_GAPS,
+            owner="acme", repo="underwriting",
+            project_name="UnderwritingRisk", version="1.2.0"
+        )
 
-    def test_full_md_contains_gap_section_header(self, tool):
-        full_md, _ = self._call(tool)
-        assert "## Gap Questionnaire" in full_md
-
-    def test_full_md_contains_gaps_content(self, tool):
-        full_md, _ = self._call(tool, gaps="1. What is the go-live date?")
-        assert "1. What is the go-live date?" in full_md
-
-    def test_full_md_contains_source_attribution(self, tool):
-        full_md, _ = self._call(tool, owner="acme", repo="my-repo", version="1.2.3")
-        assert "acme/my-repo" in full_md
-        assert "1.2.3" in full_md
-
-    def test_full_md_contains_ai_delivery_bot_attribution(self, tool):
-        full_md, _ = self._call(tool)
+        assert "acme/underwriting" in full_md
+        assert "v1.2.0" in full_md
         assert "AI Delivery Bot" in full_md
 
-    def test_gap_only_md_contains_project_name_and_version(self, tool):
-        _, gap_only_md = self._call(tool, project_name="InsuranceBot", version="2.0.0")
-        assert "InsuranceBot" in gap_only_md
-        assert "2.0.0" in gap_only_md
+    def test_gap_only_md_header_contains_project_and_version(self, tool3, fixed_utcnow):
+        _, gap_only_md = tool3.build_full_output(
+            doc=SAMPLE_DOC, gaps=SAMPLE_GAPS,
+            owner="acme", repo="underwriting",
+            project_name="UnderwritingRisk", version="1.2.0"
+        )
 
-    def test_gap_only_md_contains_gap_questions(self, tool):
-        _, gap_only_md = self._call(tool, gaps="1. Who owns this?\n2. What is the date?")
-        assert "1. Who owns this?" in gap_only_md
-        assert "2. What is the date?" in gap_only_md
-
-    def test_gap_only_md_contains_output_repo_link(self, tool, fake_shared):
-        """The gap-only doc must reference the output repo URL."""
-        _, gap_only_md = self._call(tool)
-        assert "output-owner" in gap_only_md or "output-repo" in gap_only_md
-
-    def test_gap_only_md_contains_time_estimate(self, tool):
-        _, gap_only_md = self._call(tool)
-        assert "10-15 minutes" in gap_only_md
-
-    def test_full_md_does_not_contain_gaps_delimiter(self, tool):
-        """The raw ---GAPS--- delimiter must NOT bleed into the output."""
-        full_md, gap_only_md = self._call(tool)
-        # The only horizontal rules allowed are the formatting ones (---)
-        # but the literal ---GAPS--- string should not appear
-        assert "---GAPS---" not in full_md
-        assert "---GAPS---" not in gap_only_md
-
-    def test_empty_doc_produces_valid_output(self, tool):
-        full_md, gap_only_md = self._call(tool, doc="", gaps="1. Question?")
-        assert "## Gap Questionnaire" in full_md
-        assert "1. Question?" in gap_only_md
-
-    def test_empty_gaps_produces_valid_output(
+        
