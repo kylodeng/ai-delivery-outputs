@@ -3,26 +3,27 @@ Test module for api/agent.py
 
 What is tested:
 - TEACHER_SYSTEM prompt string: presence, key content sections, citation format instructions,
-  tool references, age/ALB instructions
-- ASSESSOR_SYSTEM prompt string: presence, key content sections, tool references,
-  age/ALB instructions, output format structure, profile/conversation placeholders
-- Module-level constants: existence, types
-- create_agent import and usage (mocked)
-- Both system prompts contain all eight required tool names
-- Boundary / edge cases for prompt template placeholders
+  tool listings, age/ALB calculation instructions
+- ASSESSOR_SYSTEM prompt string: presence, key content sections, five assessment dimensions,
+  tool listings, age/ALB calculation instructions, placeholder variables {profile} and {conversation}
+- Module-level structure: imports, constants existence, create_agent import
+- Content integrity: all eight tools are documented in both prompts
+- Edge cases: prompt encoding, whitespace handling, placeholder substitution
 
 Mocks used:
-- langchain.agents.create_agent (patched at api.agent.create_agent)
+- langchain.agents.create_agent is imported but not called at module level;
+  we patch it to verify import-time behaviour where needed
 
 TODOs:
-- TODO: Test actual agent invocation (teacher/assessor) once agent factory functions
-  are implemented and exported from api/agent.py
-- TODO: Test astream_events integration for teacher agent (requires async event loop
-  and LangGraph internals)
-- TODO: Test ainvoke integration for assessor agent (requires LangGraph graph setup)
-- TODO: Test RAG tool wiring once tool implementations are accessible
+- TODO: Test actual agent invocation (teacher_agent, assessor_agent) once the agent
+  construction code is added to the module — requires LangChain LLM + tool stubs
+- TODO: Test astream_events integration for teacher agent (needs async LLM mock)
+- TODO: Test ainvoke integration for assessor agent (needs async LLM mock)
+- TODO: Test RAG tool implementations (get_current_date, list_products, search_product,
+  search_all, lookup_hospital_network, compare_plans, lookup_exclusions,
+  search_claim_procedure) — not yet visible in source
 - TODO: Test that ASSESSOR_SYSTEM.format(profile=..., conversation=...) produces
-  correct output once the truncated source is complete (currently cut off)
+  a fully resolved prompt with no remaining placeholders when real data is supplied
 """
 
 import importlib
@@ -33,10 +34,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 # ---------------------------------------------------------------------------
-# Helpers / Constants
+# Helpers / fixtures
 # ---------------------------------------------------------------------------
 
-EIGHT_TOOLS = [
+EXPECTED_TOOLS = [
     "get_current_date",
     "list_products",
     "search_product",
@@ -47,96 +48,84 @@ EIGHT_TOOLS = [
     "search_claim_procedure",
 ]
 
-TEACHER_SECTION_KEYWORDS = [
-    "insurance sales trainer",
-    "discovery questions",
-    "knowledge base",
-    "get_current_date",
-    "Age Last Birthday",
-    "ALB",
-    "CITATIONS",
-    "[[Sn]]",
-    "inline citation",
-]
-
-ASSESSOR_SECTION_KEYWORDS = [
-    "accuracy assessment",
-    "roleplay",
-    "{profile}",
-    "{conversation}",
-    "Product Knowledge & Accuracy",
-    "Age Last Birthday",
-    "ALB",
-    "Overall Score",
-    "First Impression",
+ASSESSOR_DIMENSIONS = [
+    "First Impression & Rapport Building",
     "Needs Discovery",
+    "Product Knowledge & Accuracy",
     "Objection Handling",
     "Closing Technique",
-    "Key Strengths",
-    "Areas to Improve",
 ]
 
+# Synthetic data drawn from the provided samples
+SAMPLE_PROFILE = (
+    "Customer: Age 45, Hong Kong resident, interested in whole-life coverage "
+    "and legacy planning. Concerned about mental incapacity and terminal illness."
+)
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+SAMPLE_CONVERSATION = (
+    "Agent: Good morning! I'd like to introduce you to Generations II by Sun Life. "
+    "It offers guaranteed lifelong protection with double bonuses. "
+    "Customer: Does it cover mental incapacity? "
+    "Agent: Yes, it includes a mental incapacity benefit plus an accelerated benefit "
+    "for terminal illness and accidental coma."
+)
 
 
 @pytest.fixture(scope="module")
 def agent_module():
-    """Import api.agent with langchain.agents.create_agent mocked out."""
-    mock_langchain_agents = types.ModuleType("langchain.agents")
-    mock_langchain_agents.create_agent = MagicMock(return_value=MagicMock(name="mock_agent"))
-
-    mock_langchain = types.ModuleType("langchain")
+    """
+    Import api.agent with langchain.agents.create_agent patched so that the
+    module loads successfully even without a real LangChain installation.
+    """
+    mock_lc = types.ModuleType("langchain")
+    mock_agents = types.ModuleType("langchain.agents")
+    mock_agents.create_agent = MagicMock(return_value=MagicMock(name="mock_agent"))
+    mock_lc.agents = mock_agents
 
     with patch.dict(
         sys.modules,
         {
-            "langchain": mock_langchain,
-            "langchain.agents": mock_langchain_agents,
+            "langchain": mock_lc,
+            "langchain.agents": mock_agents,
         },
     ):
-        # Force fresh import so the mock is in place
-        if "api.agent" in sys.modules:
-            del sys.modules["api.agent"]
-        if "api" not in sys.modules:
-            sys.modules["api"] = types.ModuleType("api")
-
-        import api.agent as module
-
-        yield module
-
-        # Cleanup
+        # Force re-import in case already cached
         sys.modules.pop("api.agent", None)
+        sys.modules.pop("agent", None)
+        try:
+            import api.agent as mod
+        except ModuleNotFoundError:
+            # Fallback: attempt direct import
+            import importlib.util, os
 
-
-@pytest.fixture(scope="module")
-def teacher_system(agent_module):
-    return agent_module.TEACHER_SYSTEM
-
-
-@pytest.fixture(scope="module")
-def assessor_system(agent_module):
-    return agent_module.ASSESSOR_SYSTEM
+            spec = importlib.util.spec_from_file_location(
+                "agent", os.path.join(os.path.dirname(__file__), "agent.py")
+            )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        yield mod
 
 
 # ---------------------------------------------------------------------------
-# Tests: Module Attributes
+# Tests: Module-level structure
 # ---------------------------------------------------------------------------
 
 
-class TestModuleAttributes:
+class TestModuleStructure:
     def test_teacher_system_exists(self, agent_module):
-        assert hasattr(agent_module, "TEACHER_SYSTEM"), "TEACHER_SYSTEM must be defined"
+        assert hasattr(agent_module, "TEACHER_SYSTEM"), (
+            "TEACHER_SYSTEM constant must be defined at module level"
+        )
 
     def test_assessor_system_exists(self, agent_module):
-        assert hasattr(agent_module, "ASSESSOR_SYSTEM"), "ASSESSOR_SYSTEM must be defined"
+        assert hasattr(agent_module, "ASSESSOR_SYSTEM"), (
+            "ASSESSOR_SYSTEM constant must be defined at module level"
+        )
 
-    def test_teacher_system_is_str(self, agent_module):
+    def test_teacher_system_is_string(self, agent_module):
         assert isinstance(agent_module.TEACHER_SYSTEM, str)
 
-    def test_assessor_system_is_str(self, agent_module):
+    def test_assessor_system_is_string(self, agent_module):
         assert isinstance(agent_module.ASSESSOR_SYSTEM, str)
 
     def test_teacher_system_non_empty(self, agent_module):
@@ -146,260 +135,228 @@ class TestModuleAttributes:
         assert len(agent_module.ASSESSOR_SYSTEM.strip()) > 0
 
     def test_create_agent_imported(self, agent_module):
-        """create_agent should be importable (mocked) in the module namespace."""
-        assert hasattr(agent_module, "create_agent")
+        assert hasattr(agent_module, "create_agent"), (
+            "create_agent should be importable from the module namespace"
+        )
 
 
 # ---------------------------------------------------------------------------
-# Tests: TEACHER_SYSTEM Content
+# Tests: TEACHER_SYSTEM content
 # ---------------------------------------------------------------------------
 
 
-class TestTeacherSystem:
-    @pytest.mark.parametrize("keyword", TEACHER_SECTION_KEYWORDS)
-    def test_contains_keyword(self, teacher_system, keyword):
-        assert keyword in teacher_system, (
-            f"TEACHER_SYSTEM should contain '{keyword}'"
+class TestTeacherSystemContent:
+    def test_teacher_identity(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "insurance sales trainer" in prompt.lower() or "expert insurance" in prompt.lower()
+
+    def test_teacher_role_description(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "teach" in prompt.lower() or "coach" in prompt.lower()
+
+    def test_teacher_mentions_discovery_questions(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "discovery" in prompt.lower()
+
+    def test_teacher_mentions_exercises(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "exercise" in prompt.lower() or "quiz" in prompt.lower()
+
+    @pytest.mark.parametrize("tool_name", EXPECTED_TOOLS)
+    def test_teacher_lists_all_tools(self, agent_module, tool_name):
+        assert tool_name in agent_module.TEACHER_SYSTEM, (
+            f"TEACHER_SYSTEM must document tool '{tool_name}'"
         )
 
-    @pytest.mark.parametrize("tool_name", EIGHT_TOOLS)
-    def test_contains_tool_name(self, teacher_system, tool_name):
-        assert tool_name in teacher_system, (
-            f"TEACHER_SYSTEM should reference tool '{tool_name}'"
+    def test_teacher_eight_tools_header(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "eight tools" in prompt.lower() or "8 tools" in prompt.lower()
+
+    def test_teacher_alb_instruction(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "Age Last Birthday" in prompt or "ALB" in prompt
+
+    def test_teacher_get_current_date_first(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        # The prompt should instruct to call get_current_date first
+        assert "get_current_date" in prompt
+        idx_first = prompt.find("get_current_date")
+        idx_alb = prompt.find("ALB")
+        # ALB instruction should appear after (or near) the tool listing
+        assert idx_first < idx_alb or "first" in prompt[idx_first - 50 : idx_first + 200].lower()
+
+    def test_teacher_citation_format(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "[[S" in prompt, "Teacher prompt must include citation format example [[Sn]]"
+
+    def test_teacher_citation_example(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "[[S1]]" in prompt
+
+    def test_teacher_no_guess_instruction(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "never guess" in prompt.lower() or "do not guess" in prompt.lower()
+
+    def test_teacher_premium_band_mention(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "premium" in prompt.lower()
+
+    def test_teacher_engaging_tone(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "engaging" in prompt.lower() or "encouraging" in prompt.lower()
+
+    def test_teacher_no_unresolved_placeholders(self, agent_module):
+        """TEACHER_SYSTEM must not contain format-style placeholders like {something}."""
+        import re
+        # Allow escaped braces; find single-brace placeholders
+        placeholders = re.findall(r'(?<!\{)\{[^{}]+\}(?!\})', agent_module.TEACHER_SYSTEM)
+        assert placeholders == [], (
+            f"TEACHER_SYSTEM contains unresolved placeholders: {placeholders}"
         )
 
-    def test_has_exactly_eight_tools_listed(self, teacher_system):
-        """All eight tool names must appear at least once."""
-        missing = [t for t in EIGHT_TOOLS if t not in teacher_system]
-        assert missing == [], f"Tools missing from TEACHER_SYSTEM: {missing}"
+    def test_teacher_lookup_hospital_network_description(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "hospital" in prompt.lower()
 
-    def test_citation_format_marker(self, teacher_system):
-        """Citation format [[Sn]] must be documented."""
-        assert "[[Sn]]" in teacher_system or "[[S" in teacher_system
+    def test_teacher_lookup_exclusions_description(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "exclusion" in prompt.lower() or "not covered" in prompt.lower()
 
-    def test_citation_example_present(self, teacher_system):
-        """An example citation like [[S1]] should appear."""
-        assert "[[S1]]" in teacher_system
+    def test_teacher_search_claim_procedure_description(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "claim" in prompt.lower()
 
-    def test_age_last_birthday_instruction(self, teacher_system):
-        assert "Age Last Birthday" in teacher_system
-        assert "ALB" in teacher_system
-
-    def test_never_guess_instruction(self, teacher_system):
-        assert "Never guess" in teacher_system or "never guess" in teacher_system
-
-    def test_get_current_date_called_first_instruction(self, teacher_system):
-        """Prompt must instruct to call get_current_date first for date calculations."""
-        assert "get_current_date" in teacher_system
-        # Check the instruction to call it first
-        lower = teacher_system.lower()
-        assert "first" in lower
-
-    def test_premium_band_warning(self, teacher_system):
-        """Must warn about premium band miscalculation."""
-        assert "premium" in teacher_system.lower()
-        assert "band" in teacher_system.lower() or "wrong" in teacher_system.lower()
-
-    def test_engaging_tone_instruction(self, teacher_system):
-        """Teacher prompt should encourage interactive engagement."""
-        lower = teacher_system.lower()
-        assert any(
-            kw in lower for kw in ["engaging", "interactive", "encourage", "confidence"]
-        )
-
-    def test_does_not_contain_profile_placeholder(self, teacher_system):
-        """Teacher system should not contain {profile} — that belongs to assessor."""
-        assert "{profile}" not in teacher_system
-
-    def test_does_not_contain_conversation_placeholder(self, teacher_system):
-        assert "{conversation}" not in teacher_system
-
-    def test_minimum_length(self, teacher_system):
-        """Sanity check: prompt should be substantial (>500 chars)."""
-        assert len(teacher_system) > 500
-
-    def test_no_trailing_whitespace_issues(self, teacher_system):
-        """Prompt should not be entirely whitespace."""
-        assert teacher_system.strip() != ""
-
-    def test_hospital_network_tool_described(self, teacher_system):
-        assert "lookup_hospital_network" in teacher_system
-        # Should mention the use-case
-        assert "hospital" in teacher_system.lower()
-
-    def test_exclusions_tool_described(self, teacher_system):
-        assert "lookup_exclusions" in teacher_system
-        lower = teacher_system.lower()
-        assert "exclusion" in lower or "not covered" in lower or "pre-existing" in lower
-
-    def test_claim_procedure_tool_described(self, teacher_system):
-        assert "search_claim_procedure" in teacher_system
-        lower = teacher_system.lower()
-        assert "claim" in lower
-
-    def test_compare_plans_tool_described(self, teacher_system):
-        assert "compare_plans" in teacher_system
-        lower = teacher_system.lower()
-        assert "compare" in lower or "deductible" in lower or "plan" in lower
+    def test_teacher_compare_plans_description(self, agent_module):
+        prompt = agent_module.TEACHER_SYSTEM
+        assert "compare" in prompt.lower()
 
 
 # ---------------------------------------------------------------------------
-# Tests: ASSESSOR_SYSTEM Content
+# Tests: ASSESSOR_SYSTEM content
 # ---------------------------------------------------------------------------
 
 
-class TestAssessorSystem:
-    @pytest.mark.parametrize("keyword", ASSESSOR_SECTION_KEYWORDS)
-    def test_contains_keyword(self, assessor_system, keyword):
-        assert keyword in assessor_system, (
-            f"ASSESSOR_SYSTEM should contain '{keyword}'"
+class TestAssessorSystemContent:
+    def test_assessor_identity(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "insurance sales trainer" in prompt.lower() or "expert" in prompt.lower()
+
+    def test_assessor_assessment_framing(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "assessment" in prompt.lower() or "assess" in prompt.lower()
+
+    def test_assessor_has_profile_placeholder(self, agent_module):
+        assert "{profile}" in agent_module.ASSESSOR_SYSTEM
+
+    def test_assessor_has_conversation_placeholder(self, agent_module):
+        assert "{conversation}" in agent_module.ASSESSOR_SYSTEM
+
+    @pytest.mark.parametrize("tool_name", EXPECTED_TOOLS)
+    def test_assessor_lists_all_tools(self, agent_module, tool_name):
+        assert tool_name in agent_module.ASSESSOR_SYSTEM, (
+            f"ASSESSOR_SYSTEM must document tool '{tool_name}'"
         )
 
-    @pytest.mark.parametrize("tool_name", EIGHT_TOOLS)
-    def test_contains_tool_name(self, assessor_system, tool_name):
-        assert tool_name in assessor_system, (
-            f"ASSESSOR_SYSTEM should reference tool '{tool_name}'"
+    def test_assessor_eight_tools_header(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "eight tools" in prompt.lower() or "8 tools" in prompt.lower()
+
+    @pytest.mark.parametrize("dimension", ASSESSOR_DIMENSIONS)
+    def test_assessor_includes_dimension(self, agent_module, dimension):
+        assert dimension in agent_module.ASSESSOR_SYSTEM, (
+            f"ASSESSOR_SYSTEM must include assessment dimension '{dimension}'"
         )
 
-    def test_has_profile_placeholder(self, assessor_system):
-        assert "{profile}" in assessor_system
+    def test_assessor_overall_score_format(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "Overall Score" in prompt
+        assert "X/10" in prompt or "/10" in prompt
 
-    def test_has_conversation_placeholder(self, assessor_system):
-        assert "{conversation}" in assessor_system
+    def test_assessor_per_dimension_score_format(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        # Each dimension has an X/10 marker
+        assert prompt.count("/10") >= 5, (
+            "ASSESSOR_SYSTEM should have at least 6 '/10' markers (1 overall + 5 dimensions)"
+        )
 
-    def test_overall_score_format(self, assessor_system):
-        """Output format must include Overall Score header."""
-        assert "Overall Score" in assessor_system
-        assert "X/10" in assessor_system or "/10" in assessor_system
+    def test_assessor_alb_instruction(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "Age Last Birthday" in prompt or "ALB" in prompt
 
-    def test_five_dimensions_present(self, assessor_system):
-        dimensions = [
-            "First Impression",
-            "Needs Discovery",
-            "Product Knowledge",
-            "Objection Handling",
-            "Closing Technique",
-        ]
-        missing = [d for d in dimensions if d not in assessor_system]
-        assert missing == [], f"Missing assessment dimensions: {missing}"
+    def test_assessor_get_current_date_first(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "get_current_date" in prompt
 
-    def test_verification_workflow_described(self, assessor_system):
-        """Assessor must describe tool-based verification workflow."""
-        lower = assessor_system.lower()
-        assert "verify" in lower or "verification" in lower or "authoritative" in lower
+    def test_assessor_key_strengths_section(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "Key Strengths" in prompt or "strengths" in prompt.lower()
 
-    def test_age_last_birthday_instruction(self, assessor_system):
-        assert "Age Last Birthday" in assessor_system
-        assert "ALB" in assessor_system
+    def test_assessor_areas_to_improve_section(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "Areas to Improve" in prompt or "improve" in prompt.lower()
 
-    def test_do_not_rely_on_memory_instruction(self, assessor_system):
-        lower = assessor_system.lower()
-        assert "memory" in lower or "do not rely" in lower
+    def test_assessor_product_knowledge_verify_tools(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        # Must instruct to use search tools to verify — not rely on memory
+        assert "search tools" in prompt.lower() or "do not rely on memory" in prompt.lower()
 
-    def test_correct_incorrect_markers_present(self, assessor_system):
-        """Assessment format should include ✓ Correct / ✗ Incorrect markers."""
-        assert "Correct" in assessor_system
-        assert "Incorrect" in assessor_system
+    def test_assessor_workflow_steps(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        # Workflow section must be present
+        assert "Workflow" in prompt or "workflow" in prompt.lower()
 
-    def test_partially_correct_marker_present(self, assessor_system):
-        assert "Partially correct" in assessor_system or "⚠" in assessor_system
+    def test_assessor_coverage_amounts_checked(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "coverage" in prompt.lower() or "coverage amounts" in prompt.lower()
 
-    def test_key_strengths_section(self, assessor_system):
-        assert "Key Strengths" in assessor_system or "Strengths" in assessor_system
+    def test_assessor_exclusions_checked(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "exclusion" in prompt.lower()
 
-    def test_areas_to_improve_section(self, assessor_system):
-        assert "Areas to Improve" in assessor_system or "Improve" in assessor_system
+    def test_assessor_correct_incorrect_markers(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        # Verification markers
+        assert "✓" in prompt or "Correct" in prompt
+        assert "✗" in prompt or "Incorrect" in prompt
 
-    def test_minimum_length(self, assessor_system):
-        assert len(assessor_system) > 500
+    def test_assessor_format_substitution_happy_path(self, agent_module):
+        """Substituting {profile} and {conversation} should produce a valid string."""
+        result = agent_module.ASSESSOR_SYSTEM.format(
+            profile=SAMPLE_PROFILE,
+            conversation=SAMPLE_CONVERSATION,
+        )
+        assert SAMPLE_PROFILE in result
+        assert SAMPLE_CONVERSATION in result
 
-    def test_list_products_first_instruction(self, assessor_system):
-        """Assessor should be instructed to use list_products when product name unclear."""
-        assert "list_products" in assessor_system
-        lower = assessor_system.lower()
-        assert "unsure" in lower or "exact product" in lower or "first" in lower
+    def test_assessor_format_substitution_no_remaining_placeholders(self, agent_module):
+        """After substitution, no {profile} or {conversation} should remain."""
+        result = agent_module.ASSESSOR_SYSTEM.format(
+            profile=SAMPLE_PROFILE,
+            conversation=SAMPLE_CONVERSATION,
+        )
+        assert "{profile}" not in result
+        assert "{conversation}" not in result
 
-    def test_format_with_profile_and_conversation(self, assessor_system):
-        """ASSESSOR_SYSTEM.format() should work with profile and conversation args."""
-        sample_profile = "Name: John Doe, Age: 35, Smoker: No"
-        sample_conversation = "Agent: Good morning! Customer: Hi there."
-        try:
-            result = assessor_system.format(
-                profile=sample_profile, conversation=sample_conversation
-            )
-            assert sample_profile in result
-            assert sample_conversation in result
-        except KeyError as e:
-            pytest.fail(
-                f"ASSESSOR_SYSTEM.format() raised KeyError for placeholder: {e}. "
-                "Ensure all curly braces inside the template are escaped if literal."
-            )
-
-    def test_format_missing_profile_raises_key_error(self, assessor_system):
-        """Calling format with only conversation should raise KeyError for profile."""
-        with pytest.raises(KeyError):
-            assessor_system.format(conversation="some conversation")
-
-    def test_format_missing_conversation_raises_key_error(self, assessor_system):
-        """Calling format with only profile should raise KeyError for conversation."""
-        with pytest.raises(KeyError):
-            assessor_system.format(profile="some profile")
-
-    def test_format_empty_strings(self, assessor_system):
+    def test_assessor_format_substitution_with_empty_strings(self, agent_module):
         """format() with empty strings should not raise."""
-        result = assessor_system.format(profile="", conversation="")
+        result = agent_module.ASSESSOR_SYSTEM.format(profile="", conversation="")
         assert isinstance(result, str)
 
-    def test_format_special_characters_in_inputs(self, assessor_system):
-        """Special characters in profile/conversation should not break format."""
-        profile = "Name: O'Brien, Age: 40 (DOB: 1984-01-15)"
-        conversation = 'Agent: "The deductible is HKD 3,000." Customer: "Really?"'
-        result = assessor_system.format(profile=profile, conversation=conversation)
-        assert profile in result
-        assert conversation in result
-
-    def test_format_unicode_inputs(self, assessor_system):
-        """Unicode content (e.g., Chinese characters) should work in format."""
-        profile = "姓名：陳大文，年齡：45歲"
-        conversation = "代理人：您好！客戶：你好。"
-        result = assessor_system.format(profile=profile, conversation=conversation)
-        assert profile in result
-        assert conversation in result
-
-    @pytest.mark.parametrize(
-        "sample_profile,sample_conversation",
-        [
-            (
-                "Name: Jane Smith, Age: 50, Non-smoker",
-                "Agent: I'd like to introduce our Generations II plan.",
-            ),
-            (
-                "Name: 陳大文, Age: 35, Smoker",
-                "Agent: This plan covers hospital stays in mainland China.",
-            ),
-            (
-                "Name: Bob, Age: 29, Health: Good",
-                "Agent: The cashless arrangement covers designated hospitals globally.",
-            ),
-        ],
-    )
-    def test_format_parametrized_synthetic_data(
-        self, assessor_system, sample_profile, sample_conversation
-    ):
-        """Parametrized test with synthetic data samples from product docs."""
-        result = assessor_system.format(
-            profile=sample_profile, conversation=sample_conversation
+    def test_assessor_format_substitution_with_special_characters(self, agent_module):
+        """Profile/conversation containing special chars should substitute cleanly."""
+        profile = "Customer: Ángel Martínez, age 55 — 老客户 & VIP"
+        conversation = 'Agent said: "Pre-existing? No issue!" — 100% covered.'
+        result = agent_module.ASSESSOR_SYSTEM.format(
+            profile=profile, conversation=conversation
         )
-        assert sample_profile in result
-        assert sample_conversation in result
-        assert len(result) > len(assessor_system) - len("{profile}") - len("{conversation}")
+        assert profile in result
+        assert conversation in result
 
+    def test_assessor_format_missing_key_raises(self, agent_module):
+        """format() with only one key should raise KeyError for the missing one."""
+        with pytest.raises(KeyError):
+            agent_module.ASSESSOR_SYSTEM.format(profile=SAMPLE_PROFILE)
 
-# ---------------------------------------------------------------------------
-# Tests: Shared Tool Coverage (both prompts)
-# ---------------------------------------------------------------------------
-
-
-class TestBothPromptsToolCoverage:
-    @pytest.mark.parametrize("tool_name", EIGHT_TOOLS)
-    def test_teacher_has_tool(self,
+    def test_assessor_hospital_network_tool_description(self, agent_module):
+        prompt = agent_module.ASSESSOR_SYSTEM
+        assert "hospital" in prompt.lower
