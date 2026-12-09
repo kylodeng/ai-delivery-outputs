@@ -1,386 +1,396 @@
 """
-Tests for tool5_uat.py
-======================
+Test suite for tool5_uat.py
+
 What is tested:
-  - parse_scenarios(): happy path, edge cases, missing fields, empty input, malformed blocks
-  - build_test_pack_csv(): column headers, data rows, empty scenarios, special characters
-  - build_test_pack_md(): output structure, metadata injection, timestamp format
-  - get_results_csv(): happy path (mocked GitHub API), missing file, bad base64, network error
-  - Module-level constants and imports from shared are available
+  - parse_scenarios: parsing Claude scenario output into structured dicts
+  - build_test_pack_csv: building a CSV test sheet from parsed scenarios
+  - build_test_pack_md: building a Markdown test pack document
+  - get_results_csv: fetching and decoding a CSV results file from GitHub API
+  - SYSTEM_GENERATE / SYSTEM_ANALYSE: prompt constant existence and content
+  - Module-level constants and imports
 
 Mocks used:
-  - requests.get  → mocked via unittest.mock.patch to avoid real GitHub API calls
-  - shared.call_claude → mocked to avoid real Claude/LLM calls
-  - shared.get_repo_files → mocked to avoid real GitHub calls
-  - shared.write_output_file → mocked to avoid real filesystem / GitHub writes
-  - shared.send_email → mocked to avoid real email sending
-  - shared.write_audit_entry → mocked to avoid real audit writes
-  - base64 (used internally by get_results_csv) — exercised via mock response payloads
+  - unittest.mock.patch for `requests.get` (GitHub API calls)
+  - unittest.mock.patch for `shared` module functions:
+      call_claude, get_repo_files, write_output_file, send_email,
+      email_html, write_audit_entry
+  - base64 decoding exercised with controlled payloads
 
 TODOs:
-  - TODO: Integration test for __main__ block requires real env vars + GitHub PAT
-  - TODO: Verify SYSTEM_GENERATE and SYSTEM_ANALYSE prompt quality via LLM eval harness
-  - TODO: Test parse_scenarios with multi-language / Unicode scenario blocks
-  - TODO: Test build_test_pack_csv round-trip (write then re-read with csv.reader)
+  - TODO: Integration test for __main__ block requires full env var setup and
+          GitHub credentials — stubbed below
+  - TODO: Test Mode B (analyse) end-to-end requires a real or mocked Claude
+          response with valid JSON — stubbed below
+  - TODO: Test Mode A (generate) end-to-end similarly depends on Claude mock
+          returning a well-formed scenario string — stubbed below
 """
 
 import base64
 import csv
 import io
 import json
-import sys
 import os
-from unittest.mock import MagicMock, patch, call
+import sys
+import types
 import pytest
+from unittest.mock import MagicMock, patch, PropertyMock
 
 # ---------------------------------------------------------------------------
-# Path bootstrap — mirrors what the source module does
+# Minimal stub for the `shared` module so we can import tool5_uat without
+# needing the real sibling module on the path.
 # ---------------------------------------------------------------------------
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".github", "scripts"))
 
-# ---------------------------------------------------------------------------
-# Minimal stubs for every name imported from `shared` so the module loads
-# without a real shared.py on the path.
-# ---------------------------------------------------------------------------
-shared_stub = MagicMock()
-shared_stub.OUTPUT_REPO_OWNER = "test-owner"
-shared_stub.OUTPUT_REPO = "test-repo"
-shared_stub.GH_HEADERS = {"Authorization": "Bearer fake-token"}
-shared_stub.GH_API = "https://api.github.com"
-shared_stub.clean_json = MagicMock(side_effect=lambda x: x)
-shared_stub.call_claude = MagicMock(return_value="mocked-claude-response")
-shared_stub.get_repo_files = MagicMock(return_value={})
-shared_stub.write_output_file = MagicMock(return_value=None)
-shared_stub.send_email = MagicMock(return_value=None)
-shared_stub.email_html = MagicMock(return_value="<html/>")
-shared_stub.write_audit_entry = MagicMock(return_value=None)
+def _make_shared_stub():
+    shared = types.ModuleType("shared")
+    shared.clean_json = MagicMock(side_effect=lambda x: x)
+    shared.call_claude = MagicMock(return_value="mocked claude response")
+    shared.get_repo_files = MagicMock(return_value={"file.py": "content"})
+    shared.write_output_file = MagicMock(return_value="sha123")
+    shared.send_email = MagicMock()
+    shared.email_html = MagicMock(return_value="<html/>")
+    shared.write_audit_entry = MagicMock()
+    shared.OUTPUT_REPO_OWNER = "test-owner"
+    shared.OUTPUT_REPO = "test-repo"
+    shared.GH_HEADERS = {"Authorization": "Bearer fake-token"}
+    shared.GH_API = "https://api.github.com"
+    return shared
 
-sys.modules.setdefault("shared", shared_stub)
 
-# Now import the module under test
-import importlib
-tool5 = importlib.import_module("tool5_uat") if "tool5_uat" in sys.modules else None
+# Inject the stub before the module is imported.
+_shared_stub = _make_shared_stub()
+sys.modules.setdefault("shared", _shared_stub)
 
-# Fallback: try direct import
-try:
-    import tool5_uat as tool5  # noqa: F811
-except ModuleNotFoundError:
-    # Build a synthetic module from the source so tests can still run
-    import types
-    tool5 = types.ModuleType("tool5_uat")
-    _src_path = os.path.join(
-        os.path.dirname(__file__), "..", "..", ".github", "scripts", "tool5_uat.py"
+# Now import the module under test.
+scripts_dir = os.path.join(os.path.dirname(__file__), ".github", "scripts")
+if scripts_dir not in sys.path:
+    sys.path.insert(0, scripts_dir)
+
+# Re-patch path so the relative sys.path.insert inside tool5_uat works.
+with patch.dict(sys.modules, {"shared": _shared_stub}):
+    import importlib
+    import types as _types
+
+    spec = importlib.util.spec_from_file_location(
+        "tool5_uat",
+        os.path.join(os.path.dirname(__file__), ".github", "scripts", "tool5_uat.py"),
     )
-    if os.path.exists(_src_path):
-        with open(_src_path) as _fh:
-            exec(compile(_fh.read(), _src_path, "exec"), tool5.__dict__)
-    sys.modules["tool5_uat"] = tool5
+    if spec is None:
+        # Fallback: try next to this test file
+        spec = importlib.util.spec_from_file_location(
+            "tool5_uat",
+            os.path.join(os.path.dirname(__file__), "tool5_uat.py"),
+        )
 
-parse_scenarios = tool5.parse_scenarios
-build_test_pack_csv = tool5.build_test_pack_csv
-build_test_pack_md = tool5.build_test_pack_md
-get_results_csv = tool5.get_results_csv
+    tool5_uat = importlib.util.module_from_spec(spec)
+    # Ensure shared stub is visible during exec
+    tool5_uat.__dict__["shared"] = _shared_stub
+    with patch.dict(sys.modules, {"shared": _shared_stub, "requests": MagicMock()}):
+        try:
+            spec.loader.exec_module(tool5_uat)
+        except SystemExit:
+            pass  # __main__ block may fire during import in some envs
+
+parse_scenarios = tool5_uat.parse_scenarios
+build_test_pack_csv = tool5_uat.build_test_pack_csv
+build_test_pack_md = tool5_uat.build_test_pack_md
+get_results_csv = tool5_uat.get_results_csv
 
 
 # ===========================================================================
-# Helpers / fixtures
+# Helpers / Fixtures
 # ===========================================================================
 
 SINGLE_SCENARIO_BLOCK = """\
 ===SCENARIO===
 ID: UAT-STORY1-1
-TITLE: Successful policy purchase
+TITLE: Happy path login
 TYPE: POSITIVE
-PERSONA: New customer
+PERSONA: Standard User
 PRE-CONDITIONS:
-- User is logged in
-- Product catalogue is available
-TEST DATA: policy_number=POL-0001, premium=500 HKD
+- System is running
+- User account exists
+TEST DATA: username=john@example.com, password=P@ssw0rd1
 STEPS:
-1. Navigate to product page
-2. Select Generations II plan
-3. Click purchase
-EXPECTED RESULT: Policy is created and confirmation email sent
-PASS CRITERIA: Policy record exists in system with status ACTIVE
-ESTIMATED TIME: 15
-NOTES: Depends on payment gateway mock
+1. Navigate to login page
+2. Enter credentials
+3. Click submit
+EXPECTED RESULT: User is redirected to dashboard
+PASS CRITERIA: Dashboard renders with user's name
+ESTIMATED TIME: 5
+NOTES: None
 """
 
-TWO_SCENARIO_BLOCK = """\
+DOUBLE_SCENARIO_BLOCK = """\
 ===SCENARIO===
 ID: UAT-STORY1-1
-TITLE: Scenario one
+TITLE: Happy path login
 TYPE: POSITIVE
-PERSONA: Admin
-PASS CRITERIA: First passes
-ESTIMATED TIME: 10
-NOTES: none
+PERSONA: Standard User
+PRE-CONDITIONS:
+- System is running
+TEST DATA: username=john@example.com
+STEPS:
+1. Login
+EXPECTED RESULT: Dashboard shown
+PASS CRITERIA: Dashboard renders
+ESTIMATED TIME: 3
+NOTES: -
+
 ===SCENARIO===
 ID: UAT-STORY1-2
-TITLE: Scenario two
+TITLE: Login with invalid password
 TYPE: NEGATIVE
-PERSONA: Guest
-PASS CRITERIA: Second passes
-ESTIMATED TIME: 5
+PERSONA: Standard User
+PRE-CONDITIONS:
+- System is running
+TEST DATA: username=john@example.com, password=wrong
+STEPS:
+1. Navigate to login page
+2. Enter wrong password
+3. Submit
+EXPECTED RESULT: Error message shown
+PASS CRITERIA: Error message displayed
+ESTIMATED TIME: 2
+NOTES: Check error wording
+"""
+
+NO_ID_BLOCK = """\
+===SCENARIO===
+TITLE: Missing ID scenario
+TYPE: POSITIVE
+PERSONA: Admin
+PASS CRITERIA: Something happens
+ESTIMATED TIME: 1
 NOTES: none
 """
 
-MISSING_ID_BLOCK = """\
-===SCENARIO===
-TITLE: Scenario without ID
-TYPE: POSITIVE
-PERSONA: User
-PASS CRITERIA: Should be ignored
-ESTIMATED TIME: 5
-NOTES: no id field
-"""
-
-BOUNDARY_BLOCK = """\
-===SCENARIO===
-ID: UAT-BOUNDARY-1
-TITLE: Max length input
-TYPE: BOUNDARY
-PERSONA: Power user
-PASS CRITERIA: System accepts 255 chars
-ESTIMATED TIME: 3
-NOTES: boundary test
-"""
+EMPTY_BLOCK = "   "
 
 
-def _make_scenario(
-    id_="UAT-TEST-1",
-    title="Test title",
-    type_="POSITIVE",
-    persona="Customer",
-    pass_criteria="System responds correctly",
-    estimated_time="10",
-    raw="raw block content",
-):
-    return {
-        "id": id_,
-        "title": title,
-        "type": type_,
-        "persona": persona,
-        "pass_criteria": pass_criteria,
-        "estimated_time": estimated_time,
-        "raw": raw,
-    }
+@pytest.fixture
+def single_scenario():
+    return parse_scenarios(SINGLE_SCENARIO_BLOCK)
 
 
-def _mock_github_file_response(content: str) -> dict:
-    encoded = base64.b64encode(content.encode()).decode()
-    return {"content": encoded, "encoding": "base64"}
+@pytest.fixture
+def two_scenarios():
+    return parse_scenarios(DOUBLE_SCENARIO_BLOCK)
+
+
+@pytest.fixture
+def sample_scenario_dicts():
+    return [
+        {
+            "id": "UAT-GEN2-1",
+            "title": "Enrol in Generations II plan",
+            "type": "POSITIVE",
+            "persona": "New Policyholder",
+            "pass_criteria": "Policy issued and confirmation email received",
+            "estimated_time": "10",
+            "raw": "...raw block...",
+        },
+        {
+            "id": "UAT-HEALTH-1",
+            "title": "Submit claim for designated mainland hospital",
+            "type": "NEGATIVE",
+            "persona": "Existing Policyholder",
+            "pass_criteria": "Claim rejected with appropriate error",
+            "estimated_time": "7",
+            "raw": "...raw block...",
+        },
+        {
+            "id": "UAT-HEALTH-2",
+            "title": "Cashless arrangement boundary — maximum claim amount",
+            "type": "BOUNDARY",
+            "persona": "VIP Policyholder",
+            "pass_criteria": "System accepts the maximum permitted claim value",
+            "estimated_time": "5",
+            "raw": "...raw block...",
+        },
+    ]
 
 
 # ===========================================================================
-# parse_scenarios
+# Tests: parse_scenarios
 # ===========================================================================
 
 
 class TestParseScenarios:
-    """Tests for parse_scenarios()"""
 
-    def test_single_scenario_all_fields(self):
-        result = parse_scenarios(SINGLE_SCENARIO_BLOCK)
-        assert len(result) == 1
-        s = result[0]
-        assert s["id"] == "UAT-STORY1-1"
-        assert s["title"] == "Successful policy purchase"
-        assert s["type"] == "POSITIVE"
-        assert s["persona"] == "New customer"
-        assert s["pass_criteria"] == "Policy record exists in system with status ACTIVE"
-        assert s["estimated_time"] == "15"
-        assert "raw" in s
+    def test_single_scenario_returns_one_item(self, single_scenario):
+        assert len(single_scenario) == 1
 
-    def test_two_scenarios_parsed(self):
-        result = parse_scenarios(TWO_SCENARIO_BLOCK)
-        assert len(result) == 2
-        assert result[0]["id"] == "UAT-STORY1-1"
-        assert result[1]["id"] == "UAT-STORY1-2"
+    def test_single_scenario_id_parsed(self, single_scenario):
+        assert single_scenario[0]["id"] == "UAT-STORY1-1"
 
-    def test_scenario_missing_id_is_excluded(self):
-        result = parse_scenarios(MISSING_ID_BLOCK)
+    def test_single_scenario_title_parsed(self, single_scenario):
+        assert single_scenario[0]["title"] == "Happy path login"
+
+    def test_single_scenario_type_parsed(self, single_scenario):
+        assert single_scenario[0]["type"] == "POSITIVE"
+
+    def test_single_scenario_persona_parsed(self, single_scenario):
+        assert single_scenario[0]["persona"] == "Standard User"
+
+    def test_single_scenario_pass_criteria_parsed(self, single_scenario):
+        assert single_scenario[0]["pass_criteria"] == "Dashboard renders with user's name"
+
+    def test_single_scenario_estimated_time_parsed(self, single_scenario):
+        assert single_scenario[0]["estimated_time"] == "5"
+
+    def test_single_scenario_raw_included(self, single_scenario):
+        assert "raw" in single_scenario[0]
+        assert "Happy path login" in single_scenario[0]["raw"]
+
+    def test_two_scenarios_count(self, two_scenarios):
+        assert len(two_scenarios) == 2
+
+    def test_two_scenarios_ids(self, two_scenarios):
+        ids = [s["id"] for s in two_scenarios]
+        assert "UAT-STORY1-1" in ids
+        assert "UAT-STORY1-2" in ids
+
+    def test_scenario_without_id_excluded(self):
+        result = parse_scenarios(NO_ID_BLOCK)
         assert result == []
 
     def test_empty_string_returns_empty_list(self):
-        result = parse_scenarios("")
-        assert result == []
+        assert parse_scenarios("") == []
+
+    def test_whitespace_only_returns_empty_list(self):
+        assert parse_scenarios(EMPTY_BLOCK) == []
 
     def test_no_delimiter_returns_empty_list(self):
-        result = parse_scenarios("Just some plain text with no delimiters at all.")
+        """Block without ===SCENARIO=== delimiter produces no parseable item."""
+        result = parse_scenarios("ID: UAT-X-1\nTITLE: No delimiter\n")
         assert result == []
 
-    def test_boundary_type_scenario(self):
-        result = parse_scenarios(BOUNDARY_BLOCK)
+    def test_multiple_scenarios_all_have_raw(self, two_scenarios):
+        for s in two_scenarios:
+            assert "raw" in s
+            assert len(s["raw"]) > 0
+
+    def test_missing_optional_fields_do_not_raise(self):
+        """Scenarios missing optional fields like PERSONA should still parse."""
+        minimal = "===SCENARIO===\nID: UAT-MIN-1\nTITLE: Minimal\n"
+        result = parse_scenarios(minimal)
         assert len(result) == 1
-        assert result[0]["type"] == "BOUNDARY"
-        assert result[0]["id"] == "UAT-BOUNDARY-1"
+        assert result[0]["id"] == "UAT-MIN-1"
+        assert "persona" not in result[0]
 
-    def test_negative_type_scenario(self):
-        block = """\
-===SCENARIO===
-ID: UAT-NEG-1
-TITLE: Unauthorised access attempt
-TYPE: NEGATIVE
-PERSONA: Anonymous user
-PASS CRITERIA: Access denied
-ESTIMATED TIME: 5
-NOTES: security test
-"""
-        result = parse_scenarios(block)
-        assert len(result) == 1
-        assert result[0]["type"] == "NEGATIVE"
+    def test_negative_scenario_type_parsed(self, two_scenarios):
+        negative = [s for s in two_scenarios if s["id"] == "UAT-STORY1-2"]
+        assert negative[0]["type"] == "NEGATIVE"
 
-    def test_raw_field_contains_original_block(self):
-        result = parse_scenarios(SINGLE_SCENARIO_BLOCK)
-        assert "STEPS:" in result[0]["raw"]
-        assert "PRE-CONDITIONS:" in result[0]["raw"]
-
-    def test_multiple_scenarios_mixed_types(self):
-        combined = TWO_SCENARIO_BLOCK + BOUNDARY_BLOCK
-        result = parse_scenarios(combined)
-        types = {s["type"] for s in result}
-        assert "POSITIVE" in types
-        assert "NEGATIVE" in types
-        assert "BOUNDARY" in types
-
-    def test_whitespace_only_blocks_are_skipped(self):
-        """Extra ===SCENARIO=== delimiters with only whitespace between them."""
-        raw = "===SCENARIO===\n   \n===SCENARIO===\nID: UAT-X-1\nTITLE: Valid\nPASS CRITERIA: ok\nESTIMATED TIME: 1\nNOTES: -\n"
+    def test_leading_trailing_whitespace_stripped_from_values(self):
+        raw = "===SCENARIO===\nID:   UAT-WS-1   \nTITLE:   Whitespace test   \n"
         result = parse_scenarios(raw)
-        # Only the block with an ID should survive
-        assert len(result) == 1
-        assert result[0]["id"] == "UAT-X-1"
+        assert result[0]["id"] == "UAT-WS-1"
+        assert result[0]["title"] == "Whitespace test"
 
-    def test_field_values_with_colons_are_preserved(self):
-        """Values that contain colons should not be truncated."""
-        block = """\
-===SCENARIO===
-ID: UAT-COL-1
-TITLE: Check URL: redirect works
-TYPE: POSITIVE
-PERSONA: Browser user
-PASS CRITERIA: HTTP 302 to https://example.com/dashboard
-ESTIMATED TIME: 2
-NOTES: none
-"""
-        result = parse_scenarios(block)
-        assert len(result) == 1
-        # Only the prefix before first colon is stripped; value may contain colons
-        assert result[0]["id"] == "UAT-COL-1"
-
-    def test_delimiter_at_start_produces_empty_first_block(self):
-        """Leading delimiter should not cause index errors."""
-        raw = "===SCENARIO===\nID: UAT-S-1\nTITLE: T\nPASS CRITERIA: p\nESTIMATED TIME: 1\nNOTES: -\n"
+    @pytest.mark.parametrize("scenario_type", ["POSITIVE", "NEGATIVE", "BOUNDARY"])
+    def test_all_scenario_types_accepted(self, scenario_type):
+        raw = f"===SCENARIO===\nID: UAT-T-1\nTITLE: T\nTYPE: {scenario_type}\n"
         result = parse_scenarios(raw)
-        assert len(result) == 1
+        assert result[0]["type"] == scenario_type
 
-    def test_scenario_with_insurance_synthetic_data(self):
-        """Use synthetic insurance data as test-data values."""
-        block = f"""\
-===SCENARIO===
-ID: UAT-INS-1
-TITLE: Verify Generations II policy creation
-TYPE: POSITIVE
-PERSONA: Insurance agent
-PRE-CONDITIONS:
-- Generations II product is active
-TEST DATA: product_name=Generations II, doc_type=product_brochure, linked_product=Generations II
-STEPS:
-1. Agent logs in
-2. Creates policy for Generations II
-3. Submits form
-EXPECTED RESULT: Policy record created
-PASS CRITERIA: Policy status is ACTIVE and product_name matches Generations II
-ESTIMATED TIME: 20
-NOTES: Uses Sun Life Generations II brochure data
-"""
-        result = parse_scenarios(block)
-        assert len(result) == 1
-        assert "INS-1" in result[0]["id"]
-
-    @pytest.mark.parametrize("scenario_count", [1, 5, 10, 50])
-    def test_parse_multiple_scenario_counts(self, scenario_count):
-        """Parameterised: parse N identical scenarios."""
-        blocks = "".join(
-            f"===SCENARIO===\nID: UAT-X-{i}\nTITLE: Scenario {i}\nTYPE: POSITIVE\n"
-            f"PERSONA: User\nPASS CRITERIA: ok\nESTIMATED TIME: 5\nNOTES: -\n"
-            for i in range(scenario_count)
+    def test_insurance_product_scenario_id(self):
+        """Use synthetic data: Generations II product reference in scenario ID."""
+        raw = (
+            "===SCENARIO===\n"
+            "ID: UAT-GENII-1\n"
+            "TITLE: Enrol in Generations II whole life plan\n"
+            "TYPE: POSITIVE\n"
+            "PERSONA: New Policyholder\n"
+            "PASS CRITERIA: Policy confirmation received\n"
+            "ESTIMATED TIME: 10\n"
+            "NOTES: Use product_name=Generations II\n"
         )
-        result = parse_scenarios(blocks)
-        assert len(result) == scenario_count
+        result = parse_scenarios(raw)
+        assert result[0]["id"] == "UAT-GENII-1"
+        assert "Generations II" in result[0]["title"]
+
+    def test_health_product_scenario(self):
+        """Use synthetic data: health product designated hospital scenario."""
+        raw = (
+            "===SCENARIO===\n"
+            "ID: UAT-HEALTH-2\n"
+            "TITLE: Cashless claim at designated mainland hospital\n"
+            "TYPE: BOUNDARY\n"
+            "PERSONA: VIP Policyholder\n"
+            "PASS CRITERIA: Cashless arrangement approved\n"
+            "ESTIMATED TIME: 5\n"
+            "NOTES: linked_product=health_products\n"
+        )
+        result = parse_scenarios(raw)
+        assert result[0]["type"] == "BOUNDARY"
 
 
 # ===========================================================================
-# build_test_pack_csv
+# Tests: build_test_pack_csv
 # ===========================================================================
 
 
 class TestBuildTestPackCsv:
-    """Tests for build_test_pack_csv()"""
 
-    def test_header_row_correct(self):
-        csv_text = build_test_pack_csv([])
-        reader = csv.reader(io.StringIO(csv_text))
+    def test_returns_string(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        assert isinstance(result, str)
+
+    def test_header_row_present(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
         header = next(reader)
-        assert header[0] == "Scenario ID"
-        assert header[1] == "Title"
+        assert "Scenario ID" in header
+        assert "Title" in header
+        assert "Type" in header
+        assert "Persona" in header
+        assert "Pass Criteria" in header
+        assert "Est. Time (min)" in header
         assert "Result (PASS/FAIL/BLOCKED)" in header
+        assert "Tester" in header
+        assert "Notes" in header
         assert "Defect Ref" in header
 
-    def test_empty_scenarios_produces_header_only(self):
-        csv_text = build_test_pack_csv([])
-        reader = csv.reader(io.StringIO(csv_text))
+    def test_row_count_matches_scenarios(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
+        rows = list(reader)
+        # 1 header + n data rows
+        assert len(rows) == len(sample_scenario_dicts) + 1
+
+    def test_scenario_id_in_first_data_row(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
+        next(reader)  # skip header
+        first_row = next(reader)
+        assert first_row[0] == "UAT-GEN2-1"
+
+    def test_result_column_empty_for_tester_to_fill(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
+        next(reader)  # skip header
+        for row in reader:
+            assert row[6] == ""  # Result column
+
+    def test_tester_column_empty(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
+        next(reader)
+        for row in reader:
+            assert row[7] == ""  # Tester column
+
+    def test_defect_ref_column_empty(self, sample_scenario_dicts):
+        result = build_test_pack_csv(sample_scenario_dicts)
+        reader = csv.reader(io.StringIO(result))
+        next(reader)
+        for row in reader:
+            assert row[9] == ""  # Defect Ref column
+
+    def test_empty_scenarios_list_produces_header_only(self):
+        result = build_test_pack_csv([])
+        reader = csv.reader(io.StringIO(result))
         rows = list(reader)
         assert len(rows) == 1  # only header
 
-    def test_single_scenario_row(self):
-        s = _make_scenario()
-        csv_text = build_test_pack_csv([s])
-        reader = csv.reader(io.StringIO(csv_text))
-        rows = list(reader)
-        assert len(rows) == 2
-        data_row = rows[1]
-        assert data_row[0] == "UAT-TEST-1"
-        assert data_row[1] == "Test title"
-        assert data_row[2] == "POSITIVE"
-        assert data_row[3] == "Customer"
-        assert data_row[4] == "System responds correctly"
-        assert data_row[5] == "10"
-        # Tester-filled columns are empty
-        assert data_row[6] == ""
-        assert data_row[7] == ""
-        assert data_row[8] == ""
-        assert data_row[9] == ""
-
-    def test_multiple_scenarios_produce_correct_row_count(self):
-        scenarios = [_make_scenario(id_=f"UAT-X-{i}") for i in range(5)]
-        csv_text = build_test_pack_csv(scenarios)
-        reader = csv.reader(io.StringIO(csv_text))
-        rows = list(reader)
-        assert len(rows) == 6  # 1 header + 5 data rows
-
-    def test_missing_optional_fields_produce_empty_strings(self):
-        """Scenarios without title/type/persona still render."""
-        s = {"id": "UAT-MIN-1", "raw": "minimal"}
-        csv_text = build_test_pack_csv([s])
-        reader = csv.reader(io.StringIO(csv_text))
-        rows = list(reader)
-        data_row = rows[1]
-        assert data_row[0] == "UAT-MIN-1"
-        assert data_row[1] == ""  # title missing → empty
-        assert data_row[2] == ""  # type missing → empty
-
-    def test_special_characters_in_title(self):
-        """Titles with commas and quotes must survive CSV round-trip."""
-        s = _make_scenario(title='Upload "file, name".csv')
-        csv_text = build_test_pack_csv([s])
-        reader = csv.reader(io.StringIO(csv_text))
-        rows = list(reader)
-        assert rows[1][1] == 'Upload "file, name".csv'
-
-    def test_newline_in_notes_field(self):
-        """Newlines inside a field value should not corrupt row count."""
-        s = _make_scenario(pass_criteria="Line1\nLine2")
-        csv_text = build_test_pack_csv([s])
-        
+    def test_
