@@ -1,33 +1,39 @@
 """
-Tests for api/main.py — Insurance Agent Training System FastAPI backend.
+Test module for api/main.py — Insurance Agent Training System FastAPI backend.
 
 What is tested:
 - _get_llm(): returns shared instance vs new instance based on parameters
-- _build_roleplay_system(): system prompt construction (stub — function is truncated)
-- _ROLEPLAY_SYSTEM / _PRIOR_CONTEXT_PROMPT: template variable coverage
-- FastAPI app: lifespan, CORS middleware, static mount, app metadata
-- /ingest endpoint (if present): mocked vector store
-- All HTTP endpoints reachable via TestClient with mocked dependencies
-- SHOW_TOOL_CALLS env-var parsing
+- _build_roleplay_system(): system prompt construction (stub — incomplete source)
+- FastAPI app routes: lifespan, middleware, static mounts
+- CORS middleware configuration
+- Module-level constants and environment variable loading
+- StreamingResponse generation (stubbed)
+- CustomerProfile, Session, and session management integration points
 
 Mocks used:
-- unittest.mock.patch / MagicMock for: ChatOpenAI, get_vector_store, make_rag_tools,
-  make_teacher_agent, make_assessor_agent, load_sessions, _store.load,
-  httpx.Client, httpx.AsyncClient, all session helpers
-- fastapi.testclient.TestClient for HTTP-level tests (no real network calls)
+- unittest.mock.patch / MagicMock for:
+  - ChatOpenAI (langchain_openai)
+  - httpx.Client / httpx.AsyncClient
+  - get_vector_store (core.vector_store)
+  - make_rag_tools (api.rag_tools)
+  - make_teacher_agent, make_assessor_agent (api.agent)
+  - load_sessions, create_session, get_session, delete_session,
+    list_sessions, update_session_title, generate_profile (api.sessions)
+  - StaticFiles (fastapi.staticfiles)
+  - load_dotenv (dotenv)
 
 TODOs:
-- TODO: Full body of _build_roleplay_system() is truncated — add content tests once complete
-- TODO: Tests for streaming endpoints (StreamingResponse) need async iterator mocks
-- TODO: Agent execution tests require make_teacher_agent / make_assessor_agent full signatures
-- TODO: /ingest endpoint tests depend on knowing the full endpoint implementation
-- TODO: generate_profile implementation needed to test profile generation edge cases
+- TODO: _build_roleplay_system() — source file is truncated; full implementation needed
+- TODO: _PRIOR_CONTEXT_PROMPT usage endpoint — not visible in truncated source
+- TODO: Streaming endpoints (/chat or similar) — not visible in truncated source
+- TODO: POST /ingest endpoint — not visible in truncated source
+- TODO: Integration tests for vector store ingestion pipeline
 """
 
 import importlib
 import os
 import sys
-from types import ModuleType
+import types
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 import pytest
@@ -36,291 +42,288 @@ from pydantic import SecretStr
 
 
 # ---------------------------------------------------------------------------
-# Helpers — build a fully-mocked version of api/main.py so we never hit real
-# external services (OpenAI, vector store, file system).
+# Helpers — build a fully-mocked module environment so api/main.py can import
+# without real external dependencies.
 # ---------------------------------------------------------------------------
 
-def _make_fake_modules() -> dict:
-    """Return a dict of fake modules that replace heavy dependencies."""
-    # ── langchain stubs ──────────────────────────────────────────────────────
-    lc_core_messages = ModuleType("langchain_core.messages")
-    lc_core_messages.AIMessage = MagicMock(name="AIMessage")
-    lc_core_messages.HumanMessage = MagicMock(name="HumanMessage")
-    lc_core_messages.SystemMessage = MagicMock(name="SystemMessage")
+def _make_mock_llm():
+    mock_llm = MagicMock()
+    mock_llm.model = "openai/gpt-oss-20b:free"
+    mock_llm.temperature = 0.6
+    return mock_llm
 
-    lc_core = ModuleType("langchain_core")
-    lc_core.messages = lc_core_messages
 
-    fake_chat_openai_instance = MagicMock(name="ChatOpenAIInstance")
-    fake_chat_openai_cls = MagicMock(name="ChatOpenAI", return_value=fake_chat_openai_instance)
-    lc_openai = ModuleType("langchain_openai")
-    lc_openai.ChatOpenAI = fake_chat_openai_cls
+def _patch_env(monkeypatch, overrides: dict | None = None):
+    """Set minimal environment variables required by the module."""
+    defaults = {
+        "API_KEY": "test-api-key",
+        "OPENAI_URL_BASE": "https://openrouter.ai/api/v1",
+        "OPENAI_MODEL": "openai/gpt-oss-20b:free",
+        "SHOW_TOOL_CALLS": "true",
+    }
+    if overrides:
+        defaults.update(overrides)
+    for k, v in defaults.items():
+        monkeypatch.setenv(k, v)
 
-    # ── httpx stubs ──────────────────────────────────────────────────────────
-    httpx_mod = ModuleType("httpx")
-    httpx_mod.Client = MagicMock(name="httpx.Client")
-    httpx_mod.AsyncClient = MagicMock(name="httpx.AsyncClient")
 
-    # ── dotenv stub ──────────────────────────────────────────────────────────
-    dotenv_mod = ModuleType("dotenv")
-    dotenv_mod.load_dotenv = MagicMock()
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
 
-    # ── pydantic (use real pydantic so BaseModel works) ──────────────────────
+@pytest.fixture(autouse=True)
+def _isolate_modules():
+    """Remove api.main from sys.modules before each test to allow re-import."""
+    for key in list(sys.modules.keys()):
+        if key.startswith("api.main") or key == "api.main":
+            del sys.modules[key]
+    yield
+    for key in list(sys.modules.keys()):
+        if key.startswith("api.main") or key == "api.main":
+            del sys.modules[key]
 
-    # ── core.vector_store stub ───────────────────────────────────────────────
-    fake_store = MagicMock(name="VectorStore")
-    fake_store.load.return_value = True
-    fake_store.get_known_products.return_value = ["product_a", "product_b"]
 
-    core_vs = ModuleType("core.vector_store")
-    core_vs.get_vector_store = MagicMock(return_value=fake_store)
-    core = ModuleType("core")
-    core.vector_store = core_vs
+@pytest.fixture()
+def mock_dependencies(monkeypatch):
+    """
+    Patch all heavy external imports so api.main can be imported in unit tests.
+    Returns a namespace of the important mocks.
+    """
+    _patch_env(monkeypatch)
 
-    # ── api.rag_tools stub ───────────────────────────────────────────────────
-    api_rag = ModuleType("api.rag_tools")
-    api_rag.make_rag_tools = MagicMock(return_value=[MagicMock(name="rag_tool")])
+    mock_llm_instance = _make_mock_llm()
+    mock_chat_openai_cls = MagicMock(return_value=mock_llm_instance)
 
-    # ── api.agent stub ───────────────────────────────────────────────────────
-    api_agent = ModuleType("api.agent")
-    api_agent.make_teacher_agent = MagicMock(name="make_teacher_agent")
-    api_agent.make_assessor_agent = MagicMock(name="make_assessor_agent")
+    mock_store = MagicMock()
+    mock_store.load.return_value = True
+    mock_store.get_known_products.return_value = ["ProductA", "ProductB"]
 
-    # ── api.sessions stub ────────────────────────────────────────────────────
-    class FakeCustomerProfile:
-        def __init__(self, **kwargs):
-            for k, v in kwargs.items():
-                setattr(self, k, v)
+    mock_rag_tools = [MagicMock(), MagicMock()]
 
-    class FakeSession:
-        def __init__(self, **kwargs):
-            for k, v in kwargs.items():
-                setattr(self, k, v)
+    mock_teacher_agent = MagicMock()
+    mock_assessor_agent = MagicMock()
 
-    api_sessions = ModuleType("api.sessions")
-    api_sessions.CustomerProfile = FakeCustomerProfile
-    api_sessions.Session = FakeSession
-    api_sessions.create_session = MagicMock(return_value=FakeSession(id="sess-1"))
-    api_sessions.delete_session = MagicMock(return_value=True)
-    api_sessions.generate_profile = MagicMock(return_value=FakeCustomerProfile(name="Alice"))
-    api_sessions.get_session = MagicMock(return_value=FakeSession(id="sess-1"))
-    api_sessions.list_sessions = MagicMock(return_value=[])
-    api_sessions.load_sessions = MagicMock()
-    api_sessions.update_session_title = MagicMock(return_value=True)
+    mock_session = MagicMock()
+    mock_customer_profile = MagicMock()
 
-    # ── fastapi.staticfiles stub (avoid real filesystem access) ──────────────
-    fs_mod = ModuleType("fastapi.staticfiles")
-    fs_mod.StaticFiles = MagicMock(name="StaticFiles", return_value=MagicMock())
-
-    return {
-        "httpx": httpx_mod,
-        "dotenv": dotenv_mod,
-        "langchain_core": lc_core,
-        "langchain_core.messages": lc_core_messages,
-        "langchain_openai": lc_openai,
-        "core": core,
-        "core.vector_store": core_vs,
-        "api.rag_tools": api_rag,
-        "api.agent": api_agent,
-        "api.sessions": api_sessions,
-        "fastapi.staticfiles": fs_mod,
-        # expose helpers for assertions
-        "_fake_store": fake_store,
-        "_fake_chat_openai_cls": fake_chat_openai_cls,
-        "_fake_chat_openai_instance": fake_chat_openai_instance,
-        "_FakeCustomerProfile": FakeCustomerProfile,
-        "_FakeSession": FakeSession,
-        "_api_sessions": api_sessions,
+    patches = {
+        "langchain_openai.ChatOpenAI": mock_chat_openai_cls,
+        "httpx.Client": MagicMock(return_value=MagicMock()),
+        "httpx.AsyncClient": MagicMock(return_value=MagicMock()),
+        "core.vector_store.get_vector_store": MagicMock(return_value=mock_store),
+        "api.rag_tools.make_rag_tools": MagicMock(return_value=mock_rag_tools),
+        "api.agent.make_teacher_agent": MagicMock(return_value=mock_teacher_agent),
+        "api.agent.make_assessor_agent": MagicMock(return_value=mock_assessor_agent),
+        "api.sessions.load_sessions": MagicMock(),
+        "api.sessions.create_session": MagicMock(return_value=mock_session),
+        "api.sessions.get_session": MagicMock(return_value=mock_session),
+        "api.sessions.delete_session": MagicMock(),
+        "api.sessions.list_sessions": MagicMock(return_value=[]),
+        "api.sessions.update_session_title": MagicMock(),
+        "api.sessions.generate_profile": MagicMock(return_value=mock_customer_profile),
+        "dotenv.load_dotenv": MagicMock(),
+        "fastapi.staticfiles.StaticFiles": MagicMock(),
     }
 
+    active_patches = {}
+    for target, mock_obj in patches.items():
+        # Patch via sys.modules pre-population where needed
+        pass
 
-@pytest.fixture(scope="session")
-def fake_mods():
-    return _make_fake_modules()
+    # Pre-populate sys.modules with mocked sub-packages
+    _inject_module_mocks(mock_chat_openai_cls, mock_store, mock_rag_tools,
+                         mock_teacher_agent, mock_assessor_agent, mock_session,
+                         mock_customer_profile)
 
-
-@pytest.fixture(scope="session")
-def main_module(fake_mods):
-    """Import api.main with all external dependencies stubbed out."""
-    # Remove any previously cached version
-    for mod_name in list(sys.modules.keys()):
-        if "api.main" in mod_name or "api/main" in mod_name:
-            del sys.modules[mod_name]
-
-    inject = {k: v for k, v in fake_mods.items() if not k.startswith("_")}
-    with patch.dict(sys.modules, inject):
-        # Patch StaticFiles mount so FastAPI doesn't try to access the filesystem
-        with patch("fastapi.staticfiles.StaticFiles", MagicMock(return_value=MagicMock())):
-            mod = importlib.import_module("api.main")
-    return mod
-
-
-@pytest.fixture(scope="session")
-def app(main_module):
-    return main_module.app
+    ns = types.SimpleNamespace(
+        llm_cls=mock_chat_openai_cls,
+        llm_instance=mock_llm_instance,
+        store=mock_store,
+        rag_tools=mock_rag_tools,
+        teacher_agent=mock_teacher_agent,
+        assessor_agent=mock_assessor_agent,
+        session=mock_session,
+        customer_profile=mock_customer_profile,
+    )
+    return ns
 
 
-@pytest.fixture(scope="session")
-def client(app):
-    with TestClient(app, raise_server_exceptions=True) as c:
-        yield c
+def _inject_module_mocks(mock_chat_openai_cls, mock_store, mock_rag_tools,
+                          mock_teacher_agent, mock_assessor_agent,
+                          mock_session, mock_customer_profile):
+    """Inject mocked modules into sys.modules before api.main is imported."""
+
+    # langchain_openai
+    langchain_openai_mod = types.ModuleType("langchain_openai")
+    langchain_openai_mod.ChatOpenAI = mock_chat_openai_cls
+    sys.modules.setdefault("langchain_openai", langchain_openai_mod)
+
+    # langchain_core.messages
+    lc_core = sys.modules.setdefault("langchain_core", types.ModuleType("langchain_core"))
+    lc_messages = types.ModuleType("langchain_core.messages")
+    lc_messages.AIMessage = MagicMock
+    lc_messages.HumanMessage = MagicMock
+    lc_messages.SystemMessage = MagicMock
+    sys.modules.setdefault("langchain_core.messages", lc_messages)
+
+    # httpx
+    httpx_mod = sys.modules.setdefault("httpx", types.ModuleType("httpx"))
+    httpx_mod.Client = MagicMock(return_value=MagicMock())
+    httpx_mod.AsyncClient = MagicMock(return_value=MagicMock())
+
+    # dotenv
+    dotenv_mod = sys.modules.setdefault("dotenv", types.ModuleType("dotenv"))
+    dotenv_mod.load_dotenv = MagicMock()
+
+    # core.vector_store
+    core_mod = sys.modules.setdefault("core", types.ModuleType("core"))
+    core_vs_mod = types.ModuleType("core.vector_store")
+    core_vs_mod.get_vector_store = MagicMock(return_value=mock_store)
+    sys.modules["core.vector_store"] = core_vs_mod
+
+    # api.rag_tools
+    api_mod = sys.modules.setdefault("api", types.ModuleType("api"))
+    api_rag_mod = types.ModuleType("api.rag_tools")
+    api_rag_mod.make_rag_tools = MagicMock(return_value=mock_rag_tools)
+    sys.modules["api.rag_tools"] = api_rag_mod
+
+    # api.agent
+    api_agent_mod = types.ModuleType("api.agent")
+    api_agent_mod.make_teacher_agent = MagicMock(return_value=mock_teacher_agent)
+    api_agent_mod.make_assessor_agent = MagicMock(return_value=mock_assessor_agent)
+    sys.modules["api.agent"] = api_agent_mod
+
+    # api.sessions — build a minimal CustomerProfile and Session stand-in
+    class _CustomerProfile:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    class _Session:
+        pass
+
+    api_sessions_mod = types.ModuleType("api.sessions")
+    api_sessions_mod.CustomerProfile = _CustomerProfile
+    api_sessions_mod.Session = _Session
+    api_sessions_mod.create_session = MagicMock(return_value=mock_session)
+    api_sessions_mod.delete_session = MagicMock()
+    api_sessions_mod.generate_profile = MagicMock(return_value=mock_customer_profile)
+    api_sessions_mod.get_session = MagicMock(return_value=mock_session)
+    api_sessions_mod.list_sessions = MagicMock(return_value=[])
+    api_sessions_mod.load_sessions = MagicMock()
+    api_sessions_mod.update_session_title = MagicMock()
+    sys.modules["api.sessions"] = api_sessions_mod
+
+    # fastapi.staticfiles
+    fs_mod = sys.modules.setdefault("fastapi.staticfiles", types.ModuleType("fastapi.staticfiles"))
+    fs_mod.StaticFiles = MagicMock(return_value=MagicMock())
 
 
 # ---------------------------------------------------------------------------
-# 1.  Module-level constants
+# Convenience: import api.main after mocks are in place
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def main_module(mock_dependencies):
+    """Import (or re-import) api.main with all dependencies mocked."""
+    # Ensure api.main is freshly loaded
+    sys.modules.pop("api.main", None)
+    with patch("pathlib.Path.parent", new_callable=PropertyMock):
+        import api.main as m
+    return m
+
+
+# ---------------------------------------------------------------------------
+# Tests — module-level constants
 # ---------------------------------------------------------------------------
 
 class TestModuleConstants:
-    def test_llm_temperature_default(self, main_module):
-        assert main_module._LLM_TEMPERATURE == 0.6
+    def test_llm_temperature_default(self, mock_dependencies):
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._LLM_TEMPERATURE == 0.6
 
-    def test_base_url_default(self, main_module):
-        assert "openrouter" in main_module._BASE_URL or main_module._BASE_URL.startswith("http")
+    def test_show_tool_calls_true_when_env_true(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("SHOW_TOOL_CALLS", "true")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m.SHOW_TOOL_CALLS is True
 
-    def test_llm_model_default(self, main_module):
-        assert isinstance(main_module._LLM_MODEL, str)
-        assert len(main_module._LLM_MODEL) > 0
+    def test_show_tool_calls_false_when_env_false(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("SHOW_TOOL_CALLS", "false")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m.SHOW_TOOL_CALLS is False
 
-    def test_show_tool_calls_is_bool(self, main_module):
-        assert isinstance(main_module.SHOW_TOOL_CALLS, bool)
+    def test_show_tool_calls_case_insensitive(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("SHOW_TOOL_CALLS", "TRUE")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m.SHOW_TOOL_CALLS is True
 
-    @pytest.mark.parametrize("env_val,expected", [
-        ("true", True),
-        ("True", True),
-        ("TRUE", True),
-        ("false", False),
-        ("False", False),
-        ("0", False),
-        ("yes", False),   # only "true" is truthy
-        ("", False),
-    ])
-    def test_show_tool_calls_env_parsing(self, env_val, expected):
-        result = env_val.lower() == "true"
-        assert result == expected
+    def test_show_tool_calls_mixed_case(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("SHOW_TOOL_CALLS", "True")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m.SHOW_TOOL_CALLS is True
 
-    def test_roleplay_system_template_contains_placeholders(self, main_module):
-        tmpl = main_module._ROLEPLAY_SYSTEM
-        for placeholder in ["{name}", "{age}", "{occupation}", "{profile}",
-                             "{stage_instruction}", "{today}"]:
-            assert placeholder in tmpl, f"Missing placeholder: {placeholder}"
+    def test_base_url_default(self, monkeypatch, mock_dependencies):
+        monkeypatch.delenv("OPENAI_URL_BASE", raising=False)
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._BASE_URL == "https://openrouter.ai/api/v1"
 
-    def test_prior_context_prompt_contains_placeholders(self, main_module):
-        tmpl = main_module._PRIOR_CONTEXT_PROMPT
-        for placeholder in ["{profile}", "{stage}"]:
-            assert placeholder in tmpl, f"Missing placeholder: {placeholder}"
+    def test_llm_model_default(self, monkeypatch, mock_dependencies):
+        monkeypatch.delenv("OPENAI_MODEL", raising=False)
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._LLM_MODEL == "openai/gpt-oss-20b:free"
 
-    def test_prior_context_prompt_word_limit_mentioned(self, main_module):
-        assert "350" in main_module._PRIOR_CONTEXT_PROMPT
+    def test_api_key_default_empty(self, monkeypatch, mock_dependencies):
+        monkeypatch.delenv("API_KEY", raising=False)
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._API_KEY == ""
 
-    def test_roleplay_system_instructs_no_break_character(self, main_module):
-        assert "Never break character" in main_module._ROLEPLAY_SYSTEM
+    def test_api_key_from_env(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("API_KEY", "my-secret-key")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._API_KEY == "my-secret-key"
 
-    def test_prior_context_prompt_second_person(self, main_module):
-        assert "second person" in main_module._PRIOR_CONTEXT_PROMPT.lower() or \
-               "agent's perspective" in main_module._PRIOR_CONTEXT_PROMPT
+    def test_llm_model_from_env(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-4o")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._LLM_MODEL == "gpt-4o"
+
+    def test_base_url_from_env(self, monkeypatch, mock_dependencies):
+        monkeypatch.setenv("OPENAI_URL_BASE", "https://api.openai.com/v1")
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        assert m._BASE_URL == "https://api.openai.com/v1"
 
 
 # ---------------------------------------------------------------------------
-# 2.  _get_llm()
+# Tests — _get_llm()
 # ---------------------------------------------------------------------------
 
 class TestGetLlm:
-    def test_returns_shared_instance_when_no_args(self, main_module, fake_mods):
-        """No args → returns the module-level _llm singleton."""
-        result = main_module._get_llm()
-        assert result is main_module._llm
+    def test_returns_shared_instance_when_no_args(self, mock_dependencies):
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        result = m._get_llm()
+        assert result is m._llm
 
-    def test_returns_shared_instance_default_temperature(self, main_module):
-        result = main_module._get_llm(model=None, temperature=0.6)
-        assert result is main_module._llm
+    def test_returns_shared_instance_default_temperature(self, mock_dependencies):
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        result = m._get_llm(model=None, temperature=0.6)
+        assert result is m._llm
 
-    def test_returns_new_instance_different_temperature(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        result = main_module._get_llm(temperature=0.9)
-        # A new ChatOpenAI must have been constructed
-        cls.assert_called_once()
-        call_kwargs = cls.call_args[1]
-        assert call_kwargs["temperature"] == 0.9
-
-    def test_returns_new_instance_custom_model(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(model="custom-model-x")
-        cls.assert_called_once()
-        call_kwargs = cls.call_args[1]
-        assert call_kwargs["model"] == "custom-model-x"
-
-    def test_new_instance_uses_default_model_when_model_none_but_temp_differs(
-        self, main_module, fake_mods
-    ):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(model=None, temperature=0.1)
-        cls.assert_called_once()
-        call_kwargs = cls.call_args[1]
-        assert call_kwargs["model"] == main_module._LLM_MODEL
-
-    def test_new_instance_uses_provided_model_and_temperature(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(model="gpt-special", temperature=0.3)
-        cls.assert_called_once()
-        call_kwargs = cls.call_args[1]
-        assert call_kwargs["model"] == "gpt-special"
-        assert call_kwargs["temperature"] == 0.3
-
-    def test_new_instance_uses_streaming_true(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(temperature=0.0)
-        call_kwargs = cls.call_args[1]
-        assert call_kwargs.get("streaming") is True
-
-    def test_new_instance_api_key_is_secret_str(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(temperature=0.0)
-        call_kwargs = cls.call_args[1]
-        assert isinstance(call_kwargs["api_key"], SecretStr)
-
-    def test_get_llm_with_zero_temperature(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(temperature=0.0)
-        cls.assert_called_once()
-
-    def test_get_llm_with_max_temperature(self, main_module, fake_mods):
-        cls = fake_mods["_fake_chat_openai_cls"]
-        cls.reset_mock()
-        main_module._get_llm(temperature=2.0)
-        cls.assert_called_once()
-        assert cls.call_args[1]["temperature"] == 2.0
-
-
-# ---------------------------------------------------------------------------
-# 3.  FastAPI app metadata & middleware
-# ---------------------------------------------------------------------------
-
-class TestAppMetadata:
-    def test_app_title(self, app):
-        assert app.title == "Insurance Agent Trainer"
-
-    def test_app_is_fastapi_instance(self, main_module):
-        from fastapi import FastAPI
-        assert isinstance(main_module.app, FastAPI)
-
-    def test_cors_middleware_registered(self, app):
-        from starlette.middleware.cors import CORSMiddleware
-        middleware_types = [m.cls for m in app.user_middleware if hasattr(m, "cls")]
-        assert CORSMiddleware in middleware_types
-
-    def test_allowed_cors_origins_contain_localhost(self, app):
-        from starlette.middleware.cors import CORSMiddleware
-        for m in app.user_middleware:
-            if hasattr(m, "cls") and m.cls is CORSMiddleware:
-                origins = m.kwargs.get("allow_origins", [])
-                assert any("localhost" in o for o in origins)
-                break
-
-    def test_docs_route_exists_or_static_
+    def test_returns_new_instance_when_model_differs(self, mock_dependencies):
+        sys.modules.pop("api.main", None)
+        import api.main as m
+        initial_call_count = m._llm_cls = mock_dependencies.llm_cls
+        new_llm = m._get_llm(model="gpt-4o")
+        # Should NOT return the
