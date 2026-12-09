@@ -1,383 +1,354 @@
 """
-Test suite for .github/scripts/tool5_uat.py
-
+Tests for tool5_uat.py
+======================
 What is tested:
-  - parse_scenarios: happy path, empty input, missing ID, multiple scenarios,
-    partial fields, delimiter-only input, malformed blocks
-  - build_test_pack_csv: happy path, empty list, partial scenario fields,
-    multiple rows, CSV structure/headers
-  - build_test_pack_md: happy path, version string, content inclusion,
-    timestamp format, owner/repo substitution
-  - get_results_csv: happy path, missing 'content' key (FileNotFoundError),
-    base64 decoding, URL construction
+  - parse_scenarios(): happy path, edge cases, missing fields, empty input, no delimiter
+  - build_test_pack_csv(): column headers, data rows, empty scenarios, special characters
+  - build_test_pack_md(): output structure, version/owner/repo substitution, timestamp format
+  - get_results_csv(): happy path (base64 content), missing file (FileNotFoundError)
 
 Mocks used:
-  - requests.get  (for get_results_csv) — never makes real HTTP calls
-  - shared module imports (clean_json, call_claude, get_repo_files,
-    write_output_file, send_email, email_html, write_audit_entry)
-    patched at import time via sys.modules
+  - requests.get  → patched to avoid real GitHub API calls
+  - shared module functions (call_claude, get_repo_files, write_output_file,
+    send_email, email_html, write_audit_entry) → patched at import boundary
+  - base64.b64decode → used directly (no mock needed; tested with synthetic payloads)
+  - datetime.datetime.utcnow → patched to produce deterministic timestamps
 
 TODOs:
-  - TODO: Integration tests for __main__ block require env-var orchestration
-    and mocked GitHub Actions context — stubbed below.
-  - TODO: Tests for SYSTEM_GENERATE and SYSTEM_ANALYSE prompt strings require
-    a live Claude client — stubbed below.
+  - TODO: Integration test for __main__ block requires real env vars + secrets
+  - TODO: Test SYSTEM_GENERATE / SYSTEM_ANALYSE prompt constants against Claude contract
+  - TODO: Test write_output_file + send_email orchestration in generate/analyse flows
+    once those code paths are present in full (truncated source)
 """
 
 import base64
 import csv
+import datetime
 import io
-import json
 import sys
+import os
 import types
-import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, call
 
 import pytest
 
 # ---------------------------------------------------------------------------
-# Patch the `shared` module before tool5_uat is imported so that the import
-# does not fail in a test environment that lacks the real shared.py secrets.
+# Lightweight stub for the `shared` module so the import in tool5_uat works
+# without the real shared.py being on sys.path.
 # ---------------------------------------------------------------------------
-_shared_stub = types.ModuleType("shared")
-_shared_stub.clean_json = MagicMock(side_effect=lambda x: x)
-_shared_stub.call_claude = MagicMock(return_value="")
-_shared_stub.get_repo_files = MagicMock(return_value={})
-_shared_stub.write_output_file = MagicMock(return_value=None)
-_shared_stub.send_email = MagicMock(return_value=None)
-_shared_stub.email_html = MagicMock(return_value="<html/>")
-_shared_stub.write_audit_entry = MagicMock(return_value=None)
-_shared_stub.OUTPUT_REPO_OWNER = "test-owner"
-_shared_stub.OUTPUT_REPO = "test-output-repo"
-_shared_stub.GH_HEADERS = {"Authorization": "Bearer fake-token"}
-_shared_stub.GH_API = "https://api.github.com"
 
-sys.modules.setdefault("shared", _shared_stub)
+def _make_shared_stub():
+    shared = types.ModuleType("shared")
+    shared.clean_json = MagicMock(side_effect=lambda x: x)
+    shared.call_claude = MagicMock(return_value="stub")
+    shared.get_repo_files = MagicMock(return_value={})
+    shared.write_output_file = MagicMock(return_value=None)
+    shared.send_email = MagicMock(return_value=None)
+    shared.email_html = MagicMock(return_value="<html/>")
+    shared.write_audit_entry = MagicMock(return_value=None)
+    shared.OUTPUT_REPO_OWNER = "test-owner"
+    shared.OUTPUT_REPO = "test-output-repo"
+    shared.GH_HEADERS = {"Authorization": "Bearer fake-token"}
+    shared.GH_API = "https://api.github.com"
+    return shared
 
-# Now we can safely import the module under test.
+
+# Install the stub before importing the module under test.
+sys.modules.setdefault("shared", _make_shared_stub())
+
+# Now import the module under test.
 import importlib
-import os
-
-# Ensure the scripts directory is on the path (mirrors what tool5_uat.py does)
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from tool5_uat import (  # noqa: E402
-    build_test_pack_csv,
-    build_test_pack_md,
-    get_results_csv,
-    parse_scenarios,
-)
+import tool5_uat as uat  # noqa: E402  (must come after sys.modules patch)
 
 
-# ---------------------------------------------------------------------------
+# ===========================================================================
 # Helpers / fixtures
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
-SINGLE_SCENARIO_RAW = """\
+SINGLE_SCENARIO_BLOCK = """\
 ===SCENARIO===
 ID: UAT-STORY1-1
-TITLE: Successful underwriting submission
+TITLE: Successful login with valid credentials
 TYPE: POSITIVE
-PERSONA: Underwriter
+PERSONA: Registered Customer
 PRE-CONDITIONS:
-- User is logged in
-- Application is in draft state
-TEST DATA: Age=34, Annual_Income=75000, Risk_Classification=Low
+- User account exists
+- System is online
+TEST DATA: username=cust_001, password=P@ssw0rd!
 STEPS:
-1. Navigate to application dashboard
-2. Click Submit
-3. Confirm submission dialog
-EXPECTED RESULT: Application moves to 'Submitted' state
-PASS CRITERIA: Status field shows SUBMITTED
+1. Navigate to login page
+2. Enter username and password
+3. Click Submit
+EXPECTED RESULT: User is redirected to dashboard
+PASS CRITERIA: Dashboard loads within 3 seconds
 ESTIMATED TIME: 5
-NOTES: Depends on model_card.json being loaded
-"""
+NOTES: Requires test account in staging"""
 
-MULTI_SCENARIO_RAW = """\
-===SCENARIO===
-ID: UAT-STORY1-1
-TITLE: Successful underwriting submission
-TYPE: POSITIVE
-PERSONA: Underwriter
-PASS CRITERIA: Status field shows SUBMITTED
-ESTIMATED TIME: 5
-NOTES: none
+TWO_SCENARIO_BLOCK = SINGLE_SCENARIO_BLOCK + """
 
 ===SCENARIO===
 ID: UAT-STORY1-2
-TITLE: Submission with missing income
+TITLE: Login fails with invalid password
 TYPE: NEGATIVE
-PERSONA: Underwriter
-PASS CRITERIA: Validation error displayed
+PERSONA: Registered Customer
+PRE-CONDITIONS:
+- User account exists
+TEST DATA: username=cust_001, password=wrong
+STEPS:
+1. Navigate to login page
+2. Enter wrong password
+3. Click Submit
+EXPECTED RESULT: Error message displayed
+PASS CRITERIA: Error message shown; user not logged in
 ESTIMATED TIME: 3
-NOTES: Boundary — empty Annual_Income
+NOTES: """
+
+THREE_SCENARIO_BLOCK = TWO_SCENARIO_BLOCK + """
 
 ===SCENARIO===
 ID: UAT-STORY1-3
-TITLE: Max income boundary
+TITLE: Login with empty password field (boundary)
 TYPE: BOUNDARY
-PERSONA: Senior Underwriter
-PASS CRITERIA: System accepts max value without error
-ESTIMATED TIME: 4
-NOTES: Use Annual_Income=9999999
-"""
+PERSONA: Registered Customer
+PRE-CONDITIONS:
+- System is online
+TEST DATA: username=cust_001, password=
+STEPS:
+1. Navigate to login page
+2. Leave password blank
+3. Click Submit
+EXPECTED RESULT: Validation error shown
+PASS CRITERIA: Form does not submit; inline error visible
+ESTIMATED TIME: 2
+NOTES: """
 
 
-def _make_scenario(
-    id_="UAT-S1-1",
-    title="Test Title",
-    stype="POSITIVE",
-    persona="Tester",
-    pass_criteria="Something passes",
-    estimated_time="5",
-):
-    return {
-        "id": id_,
-        "title": title,
-        "type": stype,
-        "persona": persona,
-        "pass_criteria": pass_criteria,
-        "estimated_time": estimated_time,
-        "raw": "raw block content",
-    }
+def _make_scenarios(raw: str) -> list:
+    return uat.parse_scenarios(raw)
 
 
-# ---------------------------------------------------------------------------
-# Tests: parse_scenarios
-# ---------------------------------------------------------------------------
-
+# ===========================================================================
+# parse_scenarios — happy path
+# ===========================================================================
 
 class TestParseScenarios:
-    def test_single_scenario_happy_path(self):
-        result = parse_scenarios(SINGLE_SCENARIO_RAW)
+
+    def test_single_scenario_returns_one_item(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
         assert len(result) == 1
-        s = result[0]
-        assert s["id"] == "UAT-STORY1-1"
-        assert s["title"] == "Successful underwriting submission"
-        assert s["type"] == "POSITIVE"
-        assert s["persona"] == "Underwriter"
-        assert s["pass_criteria"] == "Status field shows SUBMITTED"
-        assert s["estimated_time"] == "5"
-        assert "raw" in s
 
-    def test_multiple_scenarios(self):
-        result = parse_scenarios(MULTI_SCENARIO_RAW)
-        assert len(result) == 3
-        ids = [s["id"] for s in result]
-        assert "UAT-STORY1-1" in ids
-        assert "UAT-STORY1-2" in ids
-        assert "UAT-STORY1-3" in ids
-
-    def test_scenario_types_preserved(self):
-        result = parse_scenarios(MULTI_SCENARIO_RAW)
-        type_map = {s["id"]: s["type"] for s in result}
-        assert type_map["UAT-STORY1-1"] == "POSITIVE"
-        assert type_map["UAT-STORY1-2"] == "NEGATIVE"
-        assert type_map["UAT-STORY1-3"] == "BOUNDARY"
-
-    def test_empty_string_returns_empty_list(self):
-        result = parse_scenarios("")
-        assert result == []
-
-    def test_no_delimiter_returns_empty_list(self):
-        """A block with no ===SCENARIO=== delimiter and no ID is skipped."""
-        result = parse_scenarios("Some random text without delimiter")
-        assert result == []
-
-    def test_block_without_id_is_skipped(self):
-        raw = "===SCENARIO===\nTITLE: No ID scenario\nTYPE: POSITIVE\n"
-        result = parse_scenarios(raw)
-        assert result == []
-
-    def test_partial_fields_still_parsed(self):
-        """Scenario with only ID and TITLE — other fields absent but no crash."""
-        raw = "===SCENARIO===\nID: UAT-X-1\nTITLE: Partial scenario\n"
-        result = parse_scenarios(raw)
-        assert len(result) == 1
-        s = result[0]
-        assert s["id"] == "UAT-X-1"
-        assert s["title"] == "Partial scenario"
-        # Fields not present should not be in dict (or falsy)
-        assert s.get("type", "") == ""
-        assert s.get("persona", "") == ""
-        assert s.get("pass_criteria", "") == ""
-        assert s.get("estimated_time", "") == ""
-
-    def test_raw_field_contains_original_block(self):
-        result = parse_scenarios(SINGLE_SCENARIO_RAW)
-        assert len(result) == 1
-        raw_block = result[0]["raw"]
-        assert "UAT-STORY1-1" in raw_block
-        assert "Successful underwriting submission" in raw_block
-
-    def test_delimiter_only_returns_empty_list(self):
-        result = parse_scenarios("===SCENARIO===")
-        # block is empty after strip — skipped
-        assert result == []
-
-    def test_leading_text_before_first_delimiter_ignored(self):
-        raw = "Preamble text that should be ignored\n" + SINGLE_SCENARIO_RAW
-        result = parse_scenarios(raw)
-        assert len(result) == 1
-        assert result[0]["id"] == "UAT-STORY1-1"
-
-    def test_whitespace_stripped_from_values(self):
-        raw = "===SCENARIO===\nID:   UAT-WS-1  \nTITLE:   Whitespace Title  \n"
-        result = parse_scenarios(raw)
-        assert result[0]["id"] == "UAT-WS-1"
-        assert result[0]["title"] == "Whitespace Title"
-
-    def test_many_scenarios_all_captured(self):
-        blocks = []
-        for i in range(10):
-            blocks.append(
-                f"===SCENARIO===\nID: UAT-BIG-{i}\nTITLE: Scenario {i}\n"
-            )
-        result = parse_scenarios("\n".join(blocks))
-        assert len(result) == 10
-
-    def test_duplicate_ids_both_returned(self):
-        """parse_scenarios does not deduplicate; that is caller responsibility."""
-        raw = (
-            "===SCENARIO===\nID: UAT-DUP-1\nTITLE: First\n"
-            "===SCENARIO===\nID: UAT-DUP-1\nTITLE: Second\n"
-        )
-        result = parse_scenarios(raw)
+    def test_two_scenarios_returns_two_items(self):
+        result = uat.parse_scenarios(TWO_SCENARIO_BLOCK)
         assert len(result) == 2
 
-    def test_non_matching_lines_are_ignored(self):
-        raw = (
-            "===SCENARIO===\n"
-            "ID: UAT-X-99\n"
-            "RANDOMKEY: some value\n"
-            "ANOTHER: another value\n"
-        )
-        result = parse_scenarios(raw)
+    def test_three_scenarios_returns_three_items(self):
+        result = uat.parse_scenarios(THREE_SCENARIO_BLOCK)
+        assert len(result) == 3
+
+    def test_id_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["id"] == "UAT-STORY1-1"
+
+    def test_title_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["title"] == "Successful login with valid credentials"
+
+    def test_type_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["type"] == "POSITIVE"
+
+    def test_persona_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["persona"] == "Registered Customer"
+
+    def test_pass_criteria_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["pass_criteria"] == "Dashboard loads within 3 seconds"
+
+    def test_estimated_time_is_parsed_correctly(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert result[0]["estimated_time"] == "5"
+
+    def test_raw_field_contains_original_block(self):
+        result = uat.parse_scenarios(SINGLE_SCENARIO_BLOCK)
+        assert "UAT-STORY1-1" in result[0]["raw"]
+        assert "Successful login" in result[0]["raw"]
+
+    def test_multiple_scenario_ids_correct(self):
+        result = uat.parse_scenarios(THREE_SCENARIO_BLOCK)
+        ids = [s["id"] for s in result]
+        assert ids == ["UAT-STORY1-1", "UAT-STORY1-2", "UAT-STORY1-3"]
+
+    def test_multiple_scenario_types(self):
+        result = uat.parse_scenarios(THREE_SCENARIO_BLOCK)
+        types_ = [s["type"] for s in result]
+        assert "POSITIVE" in types_
+        assert "NEGATIVE" in types_
+        assert "BOUNDARY" in types_
+
+    # --- edge cases ---
+
+    def test_empty_string_returns_empty_list(self):
+        assert uat.parse_scenarios("") == []
+
+    def test_whitespace_only_returns_empty_list(self):
+        assert uat.parse_scenarios("   \n\n  ") == []
+
+    def test_no_delimiter_no_id_returns_empty_list(self):
+        assert uat.parse_scenarios("Just some random text without structure") == []
+
+    def test_delimiter_present_but_no_id_skipped(self):
+        """Block with delimiter but no ID line must be skipped."""
+        raw = "===SCENARIO===\nTITLE: No ID here\nTYPE: POSITIVE\n"
+        result = uat.parse_scenarios(raw)
+        assert result == []
+
+    def test_partial_scenario_missing_optional_fields(self):
+        """Scenario with only mandatory ID still parsed; optional fields absent."""
+        raw = "===SCENARIO===\nID: UAT-MIN-1\nTITLE: Minimal\n"
+        result = uat.parse_scenarios(raw)
         assert len(result) == 1
-        assert "RANDOMKEY" not in result[0]
+        assert result[0]["id"] == "UAT-MIN-1"
+        assert "type" not in result[0]
+        assert "persona" not in result[0]
+        assert "estimated_time" not in result[0]
 
-    def test_pass_criteria_with_colon_in_value(self):
-        raw = (
-            "===SCENARIO===\n"
-            "ID: UAT-COL-1\n"
-            "PASS CRITERIA: Status: SUBMITTED and time < 2s\n"
-        )
-        result = parse_scenarios(raw)
-        assert result[0]["pass_criteria"] == "Status: SUBMITTED and time < 2s"
+    def test_whitespace_trimmed_from_field_values(self):
+        raw = "===SCENARIO===\nID:   UAT-WS-1   \nTITLE:   Whitespace test   \n"
+        result = uat.parse_scenarios(raw)
+        assert result[0]["id"] == "UAT-WS-1"
+        assert result[0]["title"] == "Whitespace test"
 
-    @pytest.mark.parametrize(
-        "type_value",
-        ["POSITIVE", "NEGATIVE", "BOUNDARY"],
-    )
-    def test_all_valid_types_parsed(self, type_value):
-        raw = f"===SCENARIO===\nID: UAT-T-1\nTYPE: {type_value}\n"
-        result = parse_scenarios(raw)
-        assert result[0]["type"] == type_value
+    def test_extra_delimiter_at_start_ignored(self):
+        raw = "===SCENARIO===\n===SCENARIO===\nID: UAT-EXTRA-1\nTITLE: Valid\n"
+        result = uat.parse_scenarios(raw)
+        assert len(result) == 1
+        assert result[0]["id"] == "UAT-EXTRA-1"
+
+    def test_unicode_characters_in_title(self):
+        raw = "===SCENARIO===\nID: UAT-AR-1\nTITLE: تأكيد المستخدم\n"
+        result = uat.parse_scenarios(raw)
+        assert result[0]["title"] == "تأكيد المستخدم"
+
+    def test_colon_in_value_does_not_break_parsing(self):
+        raw = "===SCENARIO===\nID: UAT-COL-1\nTITLE: Check URL: https://example.com\n"
+        result = uat.parse_scenarios(raw)
+        # startswith("TITLE:") branch — value after first replace
+        assert "https://example.com" in result[0]["title"]
 
 
-# ---------------------------------------------------------------------------
-# Tests: build_test_pack_csv
-# ---------------------------------------------------------------------------
-
+# ===========================================================================
+# build_test_pack_csv
+# ===========================================================================
 
 class TestBuildTestPackCsv:
-    def _parse_csv(self, csv_string: str) -> list[list[str]]:
-        reader = csv.reader(io.StringIO(csv_string))
+
+    def _csv_rows(self, csv_str: str) -> list:
+        reader = csv.reader(io.StringIO(csv_str))
         return list(reader)
 
-    def test_happy_path_header_row(self):
-        csv_str = build_test_pack_csv([_make_scenario()])
-        rows = self._parse_csv(csv_str)
+    def test_header_row_correct(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
         assert rows[0] == [
-            "Scenario ID",
-            "Title",
-            "Type",
-            "Persona",
-            "Pass Criteria",
-            "Est. Time (min)",
-            "Result (PASS/FAIL/BLOCKED)",
-            "Tester",
-            "Notes",
-            "Defect Ref",
+            "Scenario ID", "Title", "Type", "Persona", "Pass Criteria",
+            "Est. Time (min)", "Result (PASS/FAIL/BLOCKED)", "Tester", "Notes", "Defect Ref"
         ]
 
-    def test_happy_path_data_row(self):
-        s = _make_scenario(
-            id_="UAT-S1-1",
-            title="My Test",
-            stype="POSITIVE",
-            persona="Underwriter",
-            pass_criteria="Result is green",
-            estimated_time="10",
-        )
-        csv_str = build_test_pack_csv([s])
-        rows = self._parse_csv(csv_str)
-        assert len(rows) == 2  # header + 1 data row
+    def test_data_row_count_matches_scenarios(self):
+        scenarios = _make_scenarios(THREE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        # 1 header + 3 data rows
+        assert len(rows) == 4
+
+    def test_scenario_id_in_first_data_column(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        assert rows[1][0] == "UAT-STORY1-1"
+
+    def test_title_in_second_data_column(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        assert rows[1][1] == "Successful login with valid credentials"
+
+    def test_result_tester_notes_defect_columns_empty(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
         data = rows[1]
-        assert data[0] == "UAT-S1-1"
-        assert data[1] == "My Test"
-        assert data[2] == "POSITIVE"
-        assert data[3] == "Underwriter"
-        assert data[4] == "Result is green"
-        assert data[5] == "10"
-        # Tester-filled columns are empty
+        # columns 6-9 are tester-filled, should be blank
         assert data[6] == ""
         assert data[7] == ""
         assert data[8] == ""
         assert data[9] == ""
 
-    def test_empty_scenario_list_only_header(self):
-        csv_str = build_test_pack_csv([])
-        rows = self._parse_csv(csv_str)
-        assert len(rows) == 1  # header only (trailing newline may add empty)
+    def test_empty_scenarios_list_returns_header_only(self):
+        csv_str = uat.build_test_pack_csv([])
+        rows = self._csv_rows(csv_str)
+        assert len(rows) == 1
         assert rows[0][0] == "Scenario ID"
 
-    def test_multiple_scenarios_multiple_rows(self):
-        scenarios = [_make_scenario(id_=f"UAT-S1-{i}") for i in range(5)]
-        csv_str = build_test_pack_csv(scenarios)
-        rows = self._parse_csv(csv_str)
-        # header + 5 data rows (possible trailing empty row from StringIO)
-        data_rows = [r for r in rows if r and r[0] != "Scenario ID"]
-        assert len(data_rows) == 5
+    def test_scenario_with_missing_fields_uses_empty_string(self):
+        scenarios = [{"id": "UAT-MIN-1", "raw": "minimal"}]
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        assert rows[1][0] == "UAT-MIN-1"
+        assert rows[1][1] == ""   # title missing → ""
+        assert rows[1][2] == ""   # type missing → ""
 
-    def test_missing_optional_fields_produce_empty_strings(self):
-        """Scenario dict with only 'raw' key — all CSV fields should be empty."""
-        s = {"raw": "some block"}
-        csv_str = build_test_pack_csv([s])
-        rows = self._parse_csv(csv_str)
-        data = rows[1]
-        assert data[0] == ""  # id
-        assert data[1] == ""  # title
-
-    def test_csv_has_ten_columns(self):
-        csv_str = build_test_pack_csv([_make_scenario()])
-        rows = self._parse_csv(csv_str)
-        assert len(rows[0]) == 10
-        assert len(rows[1]) == 10
-
-    def test_values_with_commas_are_quoted(self):
-        s = _make_scenario(title="Check Age, Income, Risk")
-        csv_str = build_test_pack_csv([s])
-        rows = self._parse_csv(csv_str)
-        assert rows[1][1] == "Check Age, Income, Risk"
-
-    def test_values_with_newlines_in_pass_criteria(self):
-        s = _make_scenario(pass_criteria="Line one\nLine two")
-        csv_str = build_test_pack_csv([s])
-        rows = self._parse_csv(csv_str)
-        assert "Line one" in rows[1][4]
-
-    def test_returns_string_type(self):
-        result = build_test_pack_csv([])
+    def test_csv_output_is_string(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        result = uat.build_test_pack_csv(scenarios)
         assert isinstance(result, str)
 
-    @pytest.mark.parametrize(
-        "scenario",
-        [
-            _make_scenario(id_="UAT-CUST-1", persona="Underwriter", stype="POSITIVE"),
-            _make_scenario(id_="UAT-CUST-2", persona="Senior Underwriter", stype="NEGATIVE"),
-            _make_scenario(id_="UAT-CUST-3", persona="Compliance Officer", stype="BOUNDARY"),
-        ],
-    )
-    def test_parameterised_personas_and_types(self, scenario):
-        csv_str = build
+    def test_special_characters_in_title_handled(self):
+        scenarios = [{"id": "UAT-SC-1", "title": 'He said, "Hello, world!"',
+                      "raw": "x"}]
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        assert rows[1][1] == 'He said, "Hello, world!"'
+
+    def test_comma_in_pass_criteria_does_not_split_column(self):
+        scenarios = [{"id": "UAT-CM-1",
+                      "pass_criteria": "field A, field B both shown",
+                      "raw": "x"}]
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        # csv.reader should handle quoting → single cell
+        assert rows[1][4] == "field A, field B both shown"
+
+    def test_ten_columns_per_data_row(self):
+        scenarios = _make_scenarios(SINGLE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        assert len(rows[1]) == 10
+
+    def test_multiple_scenarios_all_ids_present(self):
+        scenarios = _make_scenarios(THREE_SCENARIO_BLOCK)
+        csv_str = uat.build_test_pack_csv(scenarios)
+        rows = self._csv_rows(csv_str)
+        ids = [r[0] for r in rows[1:]]
+        assert "UAT-STORY1-1" in ids
+        assert "UAT-STORY1-2" in ids
+        assert "UAT-STORY1-3" in ids
+
+
+# ===========================================================================
+# build_test_pack_md
+# ===========================================================================
+
+FIXED_NOW = "2024-05-15 10:30 UTC"
+
+
+class TestBuildTestPackMd:
+
+    @pytest.fixture
+    def frozen_time(self):
+        fixed_dt = datetime.datetime(2024, 5, 15, 10, 30, 0)
+        with patch("tool5_uat.datetime") as mock_dt:
+            mock_dt.datetime.utcnow.return_value = fixed_dt
+            mock_dt.datetime.utcnow
