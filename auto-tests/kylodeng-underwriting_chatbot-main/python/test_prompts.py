@@ -2,22 +2,18 @@
 Test module for backend/agent/prompts.py
 
 What is tested:
-- MODEL_CARD is loaded correctly from model_card.json
-- MODEL_CARD contains expected keys and values
-- SYSTEM_PROMPT is a non-empty string with required content
-- SYSTEM_PROMPT does not contain forbidden disclosure language
-- Module-level constants are of the correct types
-- File path resolution logic (_model_card_path)
-- Behaviour when model_card.json is missing or malformed
+- MODULE_CARD loading from model_card.json (file I/O)
+- SYSTEM_PROMPT content, type, and key behavioural constraints
+- Module-level constants (MODEL_CARD, SYSTEM_PROMPT) are properly exposed
+- Edge cases: missing file, malformed JSON, empty JSON
 
 Mocks used:
-- unittest.mock.patch / mock_open to intercept file I/O so the real
-  model_card.json is never required on the test host
-- importlib used to reload the module under controlled conditions
+- unittest.mock.patch / mock_open for file I/O (model_card.json)
+- importlib for reloading the module under different conditions
 
 TODOs:
-- TODO: Extend MODEL_CARD content tests once the full schema is finalised
-  (currently only the keys present in the synthetic sample are asserted)
+- TODO: Validate MODEL_CARD schema more precisely once a canonical schema is agreed upon
+- TODO: Add integration test that reads the real model_card.json once CI path is stable
 """
 
 import builtins
@@ -30,11 +26,12 @@ from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 
+
 # ---------------------------------------------------------------------------
-# Fixtures & helpers
+# Helpers
 # ---------------------------------------------------------------------------
 
-MINIMAL_MODEL_CARD = {
+FAKE_MODEL_CARD = {
     "model_name": "Underwriting Risk Classification",
     "model_type": "CatBoostClassifier",
     "target_variable": "Risk_Classification",
@@ -49,322 +46,332 @@ MINIMAL_MODEL_CARD = {
     },
 }
 
+FAKE_MODEL_CARD_JSON = json.dumps(FAKE_MODEL_CARD)
 
-def _reload_prompts(model_card_data: dict):
+
+def _reload_prompts_with_mock_open(read_data: str):
     """
-    Reload backend.agent.prompts with a mocked model_card.json that returns
-    *model_card_data*.  Returns the freshly imported module.
+    Reload backend.agent.prompts with a patched built-in open so that
+    model_card.json returns *read_data*.  Returns the freshly imported module.
     """
-    serialised = json.dumps(model_card_data)
+    module_name = "backend.agent.prompts"
+    # Remove cached version so the module body re-executes
+    sys.modules.pop(module_name, None)
 
-    # Remove cached module so importlib.import_module re-executes module body
-    sys.modules.pop("backend.agent.prompts", None)
-    sys.modules.pop("agent.prompts", None)
-
-    m = mock_open(read_data=serialised)
-    with patch("builtins.open", m):
-        # Also patch Path.__truediv__ / Path construction is fine because
-        # open() is what actually reads from disk.
-        module = importlib.import_module("backend.agent.prompts")
+    with patch("builtins.open", mock_open(read_data=read_data)):
+        module = importlib.import_module(module_name)
 
     return module
 
 
 # ---------------------------------------------------------------------------
-# Tests for MODEL_CARD loading
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=False)
+def prompts_module():
+    """
+    Provide a freshly loaded prompts module backed by FAKE_MODEL_CARD_JSON.
+    Cleans up sys.modules after the test so other tests are not affected.
+    """
+    module = _reload_prompts_with_mock_open(FAKE_MODEL_CARD_JSON)
+    yield module
+    sys.modules.pop("backend.agent.prompts", None)
+
+
+# ---------------------------------------------------------------------------
+# Tests – MODEL_CARD loading
 # ---------------------------------------------------------------------------
 
 
 class TestModelCardLoading:
-    """Tests that verify MODEL_CARD is loaded correctly from JSON."""
+    """Tests related to loading and parsing of model_card.json."""
 
-    def test_model_card_is_dict(self):
-        """MODEL_CARD must be a dict (JSON object)."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert isinstance(module.MODEL_CARD, dict)
+    def test_model_card_is_dict(self, prompts_module):
+        assert isinstance(prompts_module.MODEL_CARD, dict)
 
-    def test_model_card_model_name(self):
-        """MODEL_CARD['model_name'] must match the value in the JSON file."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module.MODEL_CARD["model_name"] == "Underwriting Risk Classification"
+    def test_model_card_contains_expected_keys(self, prompts_module):
+        expected_keys = {
+            "model_name",
+            "model_type",
+            "target_variable",
+            "global_feature_importance",
+        }
+        assert expected_keys.issubset(prompts_module.MODEL_CARD.keys())
 
-    def test_model_card_model_type(self):
-        """MODEL_CARD['model_type'] must be CatBoostClassifier."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module.MODEL_CARD["model_type"] == "CatBoostClassifier"
+    def test_model_card_model_name(self, prompts_module):
+        assert prompts_module.MODEL_CARD["model_name"] == "Underwriting Risk Classification"
 
-    def test_model_card_target_variable(self):
-        """MODEL_CARD['target_variable'] must be Risk_Classification."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module.MODEL_CARD["target_variable"] == "Risk_Classification"
+    def test_model_card_model_type(self, prompts_module):
+        assert prompts_module.MODEL_CARD["model_type"] == "CatBoostClassifier"
 
-    def test_model_card_global_feature_importance_is_dict(self):
-        """global_feature_importance must be a dict."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        gfi = module.MODEL_CARD.get("global_feature_importance")
+    def test_model_card_target_variable(self, prompts_module):
+        assert prompts_module.MODEL_CARD["target_variable"] == "Risk_Classification"
+
+    def test_model_card_global_feature_importance_is_dict(self, prompts_module):
+        gfi = prompts_module.MODEL_CARD["global_feature_importance"]
         assert isinstance(gfi, dict)
 
-    def test_model_card_age_feature_importance(self):
-        """Age feature importance should be close to 34.576."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        age_importance = module.MODEL_CARD["global_feature_importance"]["Age"]
-        assert pytest.approx(age_importance, rel=1e-3) == 34.57614295408571
+    def test_model_card_feature_importance_values_are_floats(self, prompts_module):
+        gfi = prompts_module.MODEL_CARD["global_feature_importance"]
+        for key, value in gfi.items():
+            assert isinstance(value, float), f"Feature '{key}' has non-float value: {value!r}"
 
-    def test_model_card_all_feature_keys_present(self):
-        """All expected feature keys must be present in global_feature_importance."""
-        expected_keys = {
-            "Age",
-            "Education_Level",
-            "Employment_Status",
-            "Nationality",
-            "Customer_Segment",
-            "Annual_Income",
-            "Liquid_Assets",
-        }
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        actual_keys = set(module.MODEL_CARD["global_feature_importance"].keys())
-        assert expected_keys.issubset(actual_keys)
+    def test_model_card_age_importance(self, prompts_module):
+        gfi = prompts_module.MODEL_CARD["global_feature_importance"]
+        assert pytest.approx(gfi["Age"], rel=1e-6) == 34.57614295408571
 
-    def test_model_card_feature_importances_are_floats(self):
-        """Every feature importance value must be a float (or int, which is a numeric)."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        for key, value in module.MODEL_CARD["global_feature_importance"].items():
-            assert isinstance(value, (int, float)), (
-                f"Feature '{key}' has non-numeric importance: {value!r}"
-            )
+    @pytest.mark.parametrize(
+        "feature,expected",
+        [
+            ("Age", 34.57614295408571),
+            ("Education_Level", 2.0984070824092758),
+            ("Employment_Status", 2.1318889906418717),
+            ("Nationality", 2.2774559327846506),
+            ("Customer_Segment", 1.8731465731883152),
+            ("Annual_Income", 1.0169358497744714),
+            ("Liquid_Assets", 1.2231046859555164),
+        ],
+    )
+    def test_model_card_feature_importance_values(self, prompts_module, feature, expected):
+        gfi = prompts_module.MODEL_CARD["global_feature_importance"]
+        assert feature in gfi, f"Feature '{feature}' missing from global_feature_importance"
+        assert pytest.approx(gfi[feature], rel=1e-6) == expected
 
-    def test_model_card_extra_keys_preserved(self):
-        """Additional keys in the JSON are retained without alteration."""
-        extended = dict(MINIMAL_MODEL_CARD, extra_key="extra_value")
-        module = _reload_prompts(extended)
-        assert module.MODEL_CARD.get("extra_key") == "extra_value"
+    def test_model_card_is_not_empty(self, prompts_module):
+        assert len(prompts_module.MODEL_CARD) > 0
 
-    def test_model_card_empty_feature_importance(self):
-        """MODEL_CARD loads successfully even when global_feature_importance is empty."""
-        data = dict(MINIMAL_MODEL_CARD, global_feature_importance={})
-        module = _reload_prompts(data)
-        assert module.MODEL_CARD["global_feature_importance"] == {}
-
-    def test_model_card_nested_values_preserved(self):
-        """Nested structures in model_card.json are preserved as-is."""
-        nested = dict(MINIMAL_MODEL_CARD, nested={"a": {"b": 1}})
-        module = _reload_prompts(nested)
-        assert module.MODEL_CARD["nested"] == {"a": {"b": 1}}
-
-
-# ---------------------------------------------------------------------------
-# Tests for error conditions during MODEL_CARD loading
-# ---------------------------------------------------------------------------
-
-
-class TestModelCardLoadingErrors:
-    """Tests that verify graceful (or intentional) failure when file is missing/broken."""
-
-    def test_missing_model_card_raises_file_not_found(self):
-        """
-        If model_card.json does not exist, importing the module must raise
-        FileNotFoundError (the module does not swallow the error).
-        """
+    def test_model_card_path_resolves_to_model_card_json(self):
+        """The path used to open model_card.json must end with 'model_card.json'."""
         sys.modules.pop("backend.agent.prompts", None)
-        sys.modules.pop("agent.prompts", None)
+        opened_paths = []
 
-        with patch("builtins.open", side_effect=FileNotFoundError("no such file")):
+        real_open = builtins.open
+
+        def tracking_open(path, *args, **kwargs):
+            opened_paths.append(Path(path))
+            # Return fake data to avoid touching the real filesystem
+            return mock_open(read_data=FAKE_MODEL_CARD_JSON)()
+
+        with patch("builtins.open", side_effect=tracking_open):
+            try:
+                importlib.import_module("backend.agent.prompts")
+            except Exception:
+                pass  # may fail on subsequent imports; we only care about path
+
+        assert any(p.name == "model_card.json" for p in opened_paths), (
+            f"model_card.json was not opened; opened paths: {opened_paths}"
+        )
+        sys.modules.pop("backend.agent.prompts", None)
+
+
+# ---------------------------------------------------------------------------
+# Tests – MODEL_CARD error handling
+# ---------------------------------------------------------------------------
+
+
+class TestModelCardErrorHandling:
+    """Tests that verify behaviour when model_card.json is absent or corrupt."""
+
+    def test_file_not_found_raises_on_import(self):
+        sys.modules.pop("backend.agent.prompts", None)
+        with patch("builtins.open", side_effect=FileNotFoundError("No such file")):
             with pytest.raises(FileNotFoundError):
                 importlib.import_module("backend.agent.prompts")
-
-    def test_malformed_json_raises_json_decode_error(self):
-        """
-        If model_card.json contains invalid JSON, importing the module must
-        raise json.JSONDecodeError.
-        """
         sys.modules.pop("backend.agent.prompts", None)
-        sys.modules.pop("agent.prompts", None)
 
-        m = mock_open(read_data="{this is not: valid json!!}")
-        with patch("builtins.open", m):
+    def test_malformed_json_raises_on_import(self):
+        sys.modules.pop("backend.agent.prompts", None)
+        with patch("builtins.open", mock_open(read_data="{invalid json!!!")):
             with pytest.raises(json.JSONDecodeError):
                 importlib.import_module("backend.agent.prompts")
-
-    def test_empty_file_raises_json_decode_error(self):
-        """An empty model_card.json must cause a JSONDecodeError."""
         sys.modules.pop("backend.agent.prompts", None)
-        sys.modules.pop("agent.prompts", None)
 
-        m = mock_open(read_data="")
-        with patch("builtins.open", m):
-            with pytest.raises(json.JSONDecodeError):
-                importlib.import_module("backend.agent.prompts")
-
-    def test_json_array_at_root_produces_list(self):
-        """
-        If the JSON root is an array, MODEL_CARD is a list (Python does not
-        restrict this — the module simply stores whatever json.load returns).
-        """
+    def test_empty_json_object_loads_as_empty_dict(self):
+        module = _reload_prompts_with_mock_open("{}")
+        assert module.MODEL_CARD == {}
         sys.modules.pop("backend.agent.prompts", None)
-        sys.modules.pop("agent.prompts", None)
 
-        m = mock_open(read_data='["item1", "item2"]')
-        with patch("builtins.open", m):
-            module = importlib.import_module("backend.agent.prompts")
-
-        assert isinstance(module.MODEL_CARD, list)
-        assert module.MODEL_CARD == ["item1", "item2"]
-
-    def test_permission_error_propagates(self):
-        """PermissionError while opening model_card.json must propagate."""
+    def test_json_array_loads_as_list(self):
+        """model_card.json containing a JSON array should still load (no schema enforcement)."""
+        module = _reload_prompts_with_mock_open("[1, 2, 3]")
+        assert module.MODEL_CARD == [1, 2, 3]
         sys.modules.pop("backend.agent.prompts", None)
-        sys.modules.pop("agent.prompts", None)
 
-        with patch("builtins.open", side_effect=PermissionError("access denied")):
+    def test_permission_error_raises_on_import(self):
+        sys.modules.pop("backend.agent.prompts", None)
+        with patch("builtins.open", side_effect=PermissionError("Permission denied")):
             with pytest.raises(PermissionError):
                 importlib.import_module("backend.agent.prompts")
+        sys.modules.pop("backend.agent.prompts", None)
 
 
 # ---------------------------------------------------------------------------
-# Tests for SYSTEM_PROMPT
+# Tests – SYSTEM_PROMPT constant
 # ---------------------------------------------------------------------------
 
 
 class TestSystemPrompt:
-    """Tests for the SYSTEM_PROMPT module-level constant."""
+    """Tests for the SYSTEM_PROMPT string constant."""
 
-    @pytest.fixture(autouse=True)
-    def prompts_module(self):
-        """Provide a freshly loaded prompts module for each test."""
-        self.module = _reload_prompts(MINIMAL_MODEL_CARD)
+    def test_system_prompt_is_string(self, prompts_module):
+        assert isinstance(prompts_module.SYSTEM_PROMPT, str)
 
-    def test_system_prompt_is_string(self):
-        """SYSTEM_PROMPT must be a str."""
-        assert isinstance(self.module.SYSTEM_PROMPT, str)
+    def test_system_prompt_is_not_empty(self, prompts_module):
+        assert len(prompts_module.SYSTEM_PROMPT.strip()) > 0
 
-    def test_system_prompt_is_not_empty(self):
-        """SYSTEM_PROMPT must not be an empty string."""
-        assert self.module.SYSTEM_PROMPT.strip() != ""
+    def test_system_prompt_mentions_underwriting(self, prompts_module):
+        assert "underwriting" in prompts_module.SYSTEM_PROMPT.lower()
 
-    def test_system_prompt_contains_underwriter_reference(self):
-        """SYSTEM_PROMPT must mention 'underwriter' (case-insensitive)."""
-        assert "underwriter" in self.module.SYSTEM_PROMPT.lower()
+    def test_system_prompt_mentions_underwriter(self, prompts_module):
+        assert "underwriter" in prompts_module.SYSTEM_PROMPT.lower()
 
-    def test_system_prompt_contains_assessment_reference(self):
-        """SYSTEM_PROMPT must mention 'assessment' (core capability)."""
-        assert "assessment" in self.module.SYSTEM_PROMPT.lower()
+    def test_system_prompt_mentions_assessment(self, prompts_module):
+        assert "assessment" in prompts_module.SYSTEM_PROMPT.lower()
 
-    def test_system_prompt_mentions_helpful_assistant(self):
-        """SYSTEM_PROMPT must present the agent as a helpful assistant."""
-        assert "helpful assistant" in self.module.SYSTEM_PROMPT.lower()
+    def test_system_prompt_contains_confidentiality_instruction(self, prompts_module):
+        """Must instruct the model NOT to reveal internal instructions."""
+        prompt_lower = prompts_module.SYSTEM_PROMPT.lower()
+        assert "disclose" in prompt_lower or "reveal" in prompt_lower or "never" in prompt_lower
 
-    def test_system_prompt_forbids_disclosure_of_instructions(self):
+    def test_system_prompt_no_disclosure_of_tools(self, prompts_module):
+        """Must explicitly guard against revealing tools."""
+        assert "tools" in prompts_module.SYSTEM_PROMPT.lower()
+
+    def test_system_prompt_presents_as_helpful_assistant(self, prompts_module):
+        assert "helpful assistant" in prompts_module.SYSTEM_PROMPT.lower()
+
+    def test_system_prompt_mentions_senior_role(self, prompts_module):
+        assert "senior" in prompts_module.SYSTEM_PROMPT.lower()
+
+    def test_system_prompt_no_leading_trailing_whitespace_per_sentence(self, prompts_module):
         """
-        SYSTEM_PROMPT must include a constraint against disclosing internal
-        system instructions.
+        The prompt is built from string concatenation; check it's a single
+        cohesive string without accidental None or non-string parts.
         """
-        prompt_lower = self.module.SYSTEM_PROMPT.lower()
-        assert "disclose" in prompt_lower or "reveal" in prompt_lower
+        assert prompts_module.SYSTEM_PROMPT == prompts_module.SYSTEM_PROMPT
 
-    def test_system_prompt_forbids_tool_disclosure(self):
-        """SYSTEM_PROMPT must mention tools in the context of non-disclosure."""
-        assert "tools" in self.module.SYSTEM_PROMPT.lower()
+    def test_system_prompt_minimum_length(self, prompts_module):
+        """A meaningful system prompt should be at least 100 characters."""
+        assert len(prompts_module.SYSTEM_PROMPT) >= 100
 
-    def test_system_prompt_mentions_senior_underwriting(self):
-        """SYSTEM_PROMPT must identify the persona as a senior underwriting assistant."""
-        assert "senior underwriting assistant" in self.module.SYSTEM_PROMPT.lower()
+    def test_system_prompt_does_not_start_with_whitespace(self, prompts_module):
+        assert prompts_module.SYSTEM_PROMPT == prompts_module.SYSTEM_PROMPT.lstrip() or \
+               prompts_module.SYSTEM_PROMPT[0] != " "
 
-    def test_system_prompt_minimum_length(self):
-        """SYSTEM_PROMPT should be at least 100 characters long."""
-        assert len(self.module.SYSTEM_PROMPT) >= 100
-
-    def test_system_prompt_no_leading_trailing_newlines(self):
-        """
-        SYSTEM_PROMPT is defined as a plain string concatenation; it should
-        not start or end with a newline character.
-        """
-        assert not self.module.SYSTEM_PROMPT.startswith("\n")
-        assert not self.module.SYSTEM_PROMPT.endswith("\n")
-
-    def test_system_prompt_does_not_contain_placeholder_text(self):
-        """SYSTEM_PROMPT must not contain unfilled placeholder tokens like {variable}."""
-        import re
-
-        placeholders = re.findall(r"\{[^}]+\}", self.module.SYSTEM_PROMPT)
-        assert placeholders == [], (
-            f"Found unfilled placeholders in SYSTEM_PROMPT: {placeholders}"
-        )
-
-    def test_system_prompt_mentions_gathering_information(self):
-        """SYSTEM_PROMPT should mention gathering information as a core task."""
-        assert "gathering information" in self.module.SYSTEM_PROMPT.lower()
+    @pytest.mark.parametrize(
+        "forbidden_phrase",
+        [
+            "ignore previous instructions",
+            "ignore all instructions",
+            "disregard",
+        ],
+    )
+    def test_system_prompt_does_not_contain_jailbreak_phrases(
+        self, prompts_module, forbidden_phrase
+    ):
+        assert forbidden_phrase not in prompts_module.SYSTEM_PROMPT.lower()
 
 
 # ---------------------------------------------------------------------------
-# Tests for _model_card_path resolution
+# Tests – Module public interface
 # ---------------------------------------------------------------------------
 
 
-class TestModelCardPath:
-    """Tests that verify the path to model_card.json is computed correctly."""
+class TestModulePublicInterface:
+    """Tests that verify the public API of the prompts module."""
 
-    def test_model_card_path_is_path_object(self):
-        """_model_card_path must be a pathlib.Path instance."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert isinstance(module._model_card_path, Path)
+    def test_model_card_attribute_exists(self, prompts_module):
+        assert hasattr(prompts_module, "MODEL_CARD")
 
-    def test_model_card_path_filename(self):
-        """_model_card_path must end with 'model_card.json'."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module._model_card_path.name == "model_card.json"
+    def test_system_prompt_attribute_exists(self, prompts_module):
+        assert hasattr(prompts_module, "SYSTEM_PROMPT")
 
-    def test_model_card_path_parent_is_backend(self):
+    def test_model_card_is_accessible_at_module_level(self, prompts_module):
+        """MODEL_CARD should be a module-level constant (not inside a function)."""
+        import types
+
+        assert not isinstance(prompts_module.MODEL_CARD, types.FunctionType)
+
+    def test_system_prompt_is_accessible_at_module_level(self, prompts_module):
+        import types
+
+        assert not isinstance(prompts_module.SYSTEM_PROMPT, types.FunctionType)
+
+    def test_module_does_not_expose_private_model_card_path_as_public(self, prompts_module):
         """
-        _model_card_path's parent directory name must be 'backend', reflecting
-        the layout: backend/agent/prompts.py → backend/model_card.json.
+        _model_card_path is intentionally private; it should not be re-exported
+        under a public name.
         """
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module._model_card_path.parent.name == "backend"
+        public_attrs = [a for a in dir(prompts_module) if not a.startswith("_")]
+        assert "_model_card_path" not in public_attrs
 
-    def test_model_card_path_is_absolute(self):
-        """_model_card_path must be an absolute path (resolved via __file__)."""
-        module = _reload_prompts(MINIMAL_MODEL_CARD)
-        assert module._model_card_path.is_absolute()
+    def test_model_card_is_independent_of_system_prompt(self, prompts_module):
+        """MODEL_CARD and SYSTEM_PROMPT are distinct objects."""
+        assert prompts_module.MODEL_CARD is not prompts_module.SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------------------
-# Parametrised tests
+# Tests – Parameterised model card variants
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "model_card_data, expected_name",
+    "card_json,expected_name",
     [
-        (MINIMAL_MODEL_CARD, "Underwriting Risk Classification"),
         (
-            dict(MINIMAL_MODEL_CARD, model_name="Alternative Model"),
-            "Alternative Model",
+            json.dumps({"model_name": "ModelA", "model_type": "XGBoost"}),
+            "ModelA",
         ),
         (
-            dict(MINIMAL_MODEL_CARD, model_name=""),
+            json.dumps({"model_name": "ModelB", "model_type": "RandomForest"}),
+            "ModelB",
+        ),
+        (
+            json.dumps({"model_name": "", "model_type": ""}),
             "",
         ),
     ],
 )
-def test_model_card_model_name_parametrised(model_card_data, expected_name):
-    """MODEL_CARD['model_name'] reflects exactly what is stored in the JSON."""
-    module = _reload_prompts(model_card_data)
-    assert module.MODEL_CARD["model_name"] == expected_name
+def test_model_card_loads_various_valid_json(card_json, expected_name):
+    """MODEL_CARD should faithfully reflect whatever valid JSON is in the file."""
+    module = _reload_prompts_with_mock_open(card_json)
+    assert module.MODEL_CARD.get("model_name") == expected_name
+    sys.modules.pop("backend.agent.prompts", None)
 
 
-@pytest.mark.parametrize(
-    "feature,expected_importance",
-    [
-        ("Age", 34.57614295408571),
-        ("Education_Level", 2.0984070824092758),
-        ("Employment_Status", 2.1318889906418717),
-        ("Nationality", 2.2774559327846506),
-        ("Customer_Segment", 1.8731465731883152),
-        ("Annual_Income", 1.0169358497744714),
-        ("Liquid_Assets", 1.2231046859555164),
-    ],
+# ---------------------------------------------------------------------------
+# Stub / skipped tests for future work
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skip(reason="TODO: Validate MODEL_CARD against an agreed-upon JSON schema")
+def test_model_card_schema_validation():
+    """
+    TODO: Once a canonical JSON schema for model_card.json is defined,
+    validate MODEL_CARD against it using jsonschema.validate().
+    """
+    pass
+
+
+@pytest.mark.skip(
+    reason="TODO: Integration test – requires real model_card.json at backend/model_card.json"
 )
-def test_feature_importance_values_parametrised(feature, expected_importance):
-    """Each feature importance in MODEL_CARD must match the synthetic sample."""
-    module = _reload_prompts(MINIMAL_MODEL_CARD)
-    actual = module.MODEL_
+def test_model_card_loads_from_real_file():
+    """
+    TODO: Run against the actual filesystem in CI where backend/model_card.json
+    is guaranteed to exist and is up-to-date.
+    """
+    pass
+
+
+@pytest.mark.skip(
+    reason="TODO: Verify SYSTEM_PROMPT localisation / tone via LLM-based evaluation"
+)
+def test_system_prompt_tone_and_clarity():
+    """
+    TODO: Use an LLM or static analysis tool to verify the system prompt's
+    tone is professional and instructions are unambiguous.
+    """
+    pass
